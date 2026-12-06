@@ -1,1 +1,6 @@
-
+fastapi
+uvicorn[standard]
+yt-dlp
+imageio-ffmpeg
+pydantic
+python-multipart
