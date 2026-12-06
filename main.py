@@ -34,7 +34,7 @@ def cleanup_file(file_path: str):
     if os.path.exists(parent_dir):
         shutil.rmtree(parent_dir, ignore_errors=True)
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
     return {"status": "online", "engine": "Save2Offline Universal API v2.0"}
 
