@@ -1,6 +1,6 @@
 fastapi
 uvicorn[standard]
-yt-dlp
+yt-dlp[default]>=2026.12.6
 imageio-ffmpeg
 pydantic
 python-multipart
