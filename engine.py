@@ -20,28 +20,53 @@ def _write_temp_cookie(cookie_text: Optional[str]) -> Optional[str]:
     return path
 
 
-def _base_ydl_opts(cookie_path: Optional[str]) -> Dict[str, Any]:
+def _build_opts(cookie_path: Optional[str], use_cookies: bool = True) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "ffmpeg_location": FFMPEG_PATH,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["mweb", "web"],
+            },
+            "youtubepot-bgutilhttp": {
+                "base_url": ["http://127.0.0.1:4416"],
+            },
+        },
     }
-    if cookie_path:
+    if use_cookies and cookie_path:
         opts["cookiefile"] = cookie_path
     return opts
 
 
+def _run_ytdlp(url: str, extra: Dict[str, Any], cookie_path: Optional[str], download: bool = False):
+    attempts = []
+    # ১. কুকি + bgutil PO Token একসাথে চেষ্টা করবে
+    if cookie_path:
+        attempts.append(_build_opts(cookie_path, use_cookies=True))
+    # ২. কুকি বাতিল হলে কুকি ছাড়া শুধু bgutil PO Token দিয়ে চেষ্টা করবে
+    attempts.append(_build_opts(None, use_cookies=False))
+
+    last_err = None
+    for opts in attempts:
+        run_opts = dict(opts)
+        run_opts.update(extra)
+        try:
+            with yt_dlp.YoutubeDL(run_opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+                if info:
+                    return info
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err or RuntimeError("ভিডিও ফরম্যাট লোড করা সম্ভব হয়নি।")
+
+
 def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
     cookie_path = _write_temp_cookie(cookie_text)
-    ydl_opts = _base_ydl_opts(cookie_path)
-
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-
-        if not info:
-            raise RuntimeError("লিংক থেকে কোনো মিডিয়া তথ্য পাওয়া যায়নি।")
+        info = _run_ytdlp(url, {}, cookie_path, download=False)
 
         entries = info.get("entries")
         carousel_items: List[Dict[str, Any]] = []
@@ -96,27 +121,27 @@ def process_download(
     file_id = uuid.uuid4().hex[:10]
     raw_template = os.path.join(temp_dir, f"{file_id}.%(ext)s")
 
-    ydl_opts = _base_ydl_opts(cookie_path)
-    ydl_opts["outtmpl"] = raw_template
-    ydl_opts["merge_output_format"] = "mp4"
+    extra: Dict[str, Any] = {
+        "outtmpl": raw_template,
+        "merge_output_format": "mp4",
+    }
 
     if mode == "audio":
-        ydl_opts["format"] = "bestaudio/best"
-        ydl_opts["postprocessors"] = [{
+        extra["format"] = "bestaudio/best"
+        extra["postprocessors"] = [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
             "preferredquality": "320",
         }]
     else:
-        ydl_opts["format"] = (
+        extra["format"] = (
             f"bestvideo[height<={quality}]+bestaudio/"
             f"best[height<={quality}]/"
             f"bestvideo+bestaudio/best"
         )
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        _run_ytdlp(url, extra, cookie_path, download=True)
 
         downloaded_files = os.listdir(temp_dir)
         if not downloaded_files:
