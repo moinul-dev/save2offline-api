@@ -10,7 +10,6 @@ FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
 
 def _write_temp_cookie(cookie_text: Optional[str]) -> Optional[str]:
-    """ইউজার কুকি দিলে সেটি নেবে, নাহলে Render-এর YOUTUBE_COOKIES বা DEFAULT_COOKIES ব্যবহার করবে"""
     env_cookie = os.getenv("YOUTUBE_COOKIES") or os.getenv("DEFAULT_COOKIES") or ""
     raw_cookie = cookie_text.strip() if (cookie_text and cookie_text.strip()) else env_cookie.strip()
     if not raw_cookie:
@@ -21,43 +20,55 @@ def _write_temp_cookie(cookie_text: Optional[str]) -> Optional[str]:
     return path
 
 
-def _base_ydl_opts(cookie_path: Optional[str]) -> Dict[str, Any]:
+def _build_opts(cookie_path: Optional[str], use_cookies: bool = True) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "ignore_no_formats_error": True,
         "ffmpeg_location": FFMPEG_PATH,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv_embedded", "mweb", "android"]
-            }
-        },
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Mobile Safari/537.36"
-            )
-        },
+        "js_runtimes": {"node": {}},
     }
-    if cookie_path:
+    if use_cookies and cookie_path:
         opts["cookiefile"] = cookie_path
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["web", "mweb"]
+            }
+        }
+    else:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android_vr", "ios", "tv"]
+            }
+        }
     return opts
 
 
+def _extract_with_fallback(url: str, base_extra: Dict[str, Any], cookie_path: Optional[str], download: bool = False):
+    attempts = []
+    if cookie_path:
+        attempts.append(_build_opts(cookie_path, use_cookies=True))
+    attempts.append(_build_opts(None, use_cookies=False))
+
+    last_err = None
+    for opts in attempts:
+        run_opts = dict(opts)
+        run_opts.update(base_extra)
+        try:
+            with yt_dlp.YoutubeDL(run_opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+                if info:
+                    return info
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err or RuntimeError("ভিডিও ফরম্যাট লোড করা সম্ভব হয়নি।")
+
+
 def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
-    """যেকোনো পাবলিক/প্রাইভেট লিংক বিশ্লেষণ করে ভিডিও, অডিও ও ফটো ক্যারোসেল বের করে"""
     cookie_path = _write_temp_cookie(cookie_text)
-    ydl_opts = _base_ydl_opts(cookie_path)
-    ydl_opts["extract_flat"] = False
-
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-
-        if not info:
-            raise RuntimeError("লিংক থেকে কোনো মিডিয়া তথ্য পাওয়া যায়নি।")
+        info = _extract_with_fallback(url, {"extract_flat": False}, cookie_path, download=False)
 
         entries = info.get("entries")
         carousel_items: List[Dict[str, Any]] = []
@@ -112,34 +123,32 @@ def process_download(
     end_time: Optional[str] = None,
     cookie_text: Optional[str] = None
 ) -> str:
-    """ভিডিও (অডিওসহ মার্জ করা), MP3, GIF অথবা ট্রিম করা ক্লিপ জেনারেট করে ফাইলের পাথ দেয়"""
     cookie_path = _write_temp_cookie(cookie_text)
     temp_dir = tempfile.mkdtemp(prefix="s2o_")
     file_id = uuid.uuid4().hex[:10]
     raw_template = os.path.join(temp_dir, f"{file_id}.%(ext)s")
 
-    ydl_opts = _base_ydl_opts(cookie_path)
-    ydl_opts["ignore_no_formats_error"] = False
-    ydl_opts["outtmpl"] = raw_template
-    ydl_opts["merge_output_format"] = "mp4"
+    extra: Dict[str, Any] = {
+        "outtmpl": raw_template,
+        "merge_output_format": "mp4",
+    }
 
     if mode == "audio":
-        ydl_opts["format"] = "ba/b"
-        ydl_opts["postprocessors"] = [{
+        extra["format"] = "ba/b"
+        extra["postprocessors"] = [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
             "preferredquality": "320",
         }]
     else:
-        ydl_opts["format"] = (
+        extra["format"] = (
             f"bv*[height<={quality}]+ba/"
             f"b[height<={quality}]/"
             f"bv*+ba/b"
         )
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        _extract_with_fallback(url, extra, cookie_path, download=True)
 
         downloaded_files = os.listdir(temp_dir)
         if not downloaded_files:
