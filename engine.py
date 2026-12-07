@@ -29,7 +29,6 @@ def _extract_yt_id(url: str) -> Optional[str]:
 
 
 def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
-    # 1. Try Piped nodes
     piped_nodes = [
         "https://pipedapi.kavin.rocks",
         "https://pipedapi.tokhmi.xyz",
@@ -57,35 +56,6 @@ def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
         except Exception:
             continue
 
-    # 2. Try Invidious nodes
-    inv_nodes = [
-        "https://inv.nadeko.net",
-        "https://invidious.nerdvpn.de",
-        "https://invidious.privacyredirect.com",
-        "https://yt.artemislena.eu",
-    ]
-    for node in inv_nodes:
-        try:
-            req = Request(f"{node}/api/v1/videos/{vid_id}", headers={"User-Agent": "Mozilla/5.0"})
-            with urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            if data.get("title"):
-                return {
-                    "status": "success",
-                    "title": data.get("title"),
-                    "uploader": data.get("author") or "YouTube",
-                    "platform": "YouTube",
-                    "duration": int(data.get("lengthSeconds") or 0),
-                    "thumbnail": f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
-                    "resolutions": [1080, 720, 480, 360],
-                    "is_carousel": False,
-                    "carousel": [],
-                    "direct_url": "",
-                }
-        except Exception:
-            continue
-
-    # 3. Try YouTube oEmbed fallback
     try:
         oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid_id}&format=json"
         with urlopen(Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"}), timeout=8) as resp:
@@ -157,10 +127,10 @@ def _build_opts(cookie_path: Optional[str], client_list: List[str]) -> Dict[str,
         "no_warnings": True,
         "noplaylist": True,
         "ffmpeg_location": FFMPEG_PATH,
+        "js_runtimes": {"node": {}},
         "extractor_args": {
             "youtube": {
                 "player_client": client_list,
-                "skip": ["webpage", "configs"],
             }
         },
     }
@@ -172,8 +142,8 @@ def _build_opts(cookie_path: Optional[str], client_list: List[str]) -> Dict[str,
 def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[str], download: bool = False):
     attempts = []
     if cookie_path:
-        attempts.append(_build_opts(cookie_path, ["mweb", "tv"]))
-    attempts.append(_build_opts(None, ["android_vr", "ios"]))
+        attempts.append(_build_opts(cookie_path, ["web", "mweb"]))
+    attempts.append(_build_opts(None, ["android_vr", "ios", "tv"]))
 
     errors = []
     for opts in attempts:
