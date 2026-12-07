@@ -6,12 +6,20 @@ import tempfile
 import subprocess
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from typing import Optional, Dict, Any, List
 import yt_dlp
 import imageio_ffmpeg
 
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
-YT_RELAY_URL = os.getenv("YT_RELAY_URL", "").rstrip("/")
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def _get_relay_url() -> str:
+    raw = os.getenv("YT_RELAY_URL", "").strip().rstrip("/")
+    if raw and not raw.startswith(("http://", "https://")):
+        raw = "https://" + raw
+    return raw
 
 
 def _write_temp_cookie(cookie_text: Optional[str]) -> Optional[str]:
@@ -34,24 +42,33 @@ def _extract_yt_id(url: str) -> Optional[str]:
 
 
 def _yt_relay_player(video_id: str) -> Dict[str, Any]:
-    if not YT_RELAY_URL:
+    relay = _get_relay_url()
+    if not relay:
         raise RuntimeError("Render Environment-এ YT_RELAY_URL সেট করা নেই।")
     req = Request(
-        f"{YT_RELAY_URL}/player",
+        f"{relay}/player",
         data=json.dumps({"videoId": video_id}).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "Save2Offline/2.0"},
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": BROWSER_UA,
+        },
         method="POST",
     )
-    with urlopen(req, timeout=20) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urlopen(req, timeout=25) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+    except HTTPError as e:
+        raise RuntimeError(f"Relay HTTP {e.code}: YT_RELAY_URL সঠিক আছে কি না চেক করুন ({relay})")
     if not res.get("ok"):
         raise RuntimeError(res.get("error") or "YouTube stream extraction failed")
     return res
 
 
 def _download_relayed_stream(stream_url: str, ua: str, out_path: str) -> None:
-    proxied = f"{YT_RELAY_URL}/stream?url={quote(stream_url, safe='')}&ua={quote(ua, safe='')}"
-    req = Request(proxied, headers={"User-Agent": "Save2Offline/2.0"})
+    relay = _get_relay_url()
+    proxied = f"{relay}/stream?url={quote(stream_url, safe='')}&ua={quote(ua, safe='')}"
+    req = Request(proxied, headers={"User-Agent": BROWSER_UA})
     with urlopen(req, timeout=120) as resp, open(out_path, "wb") as f:
         while True:
             chunk = resp.read(131072)
@@ -118,7 +135,6 @@ def _download_youtube(url: str, mode: str, quality: int, temp_dir: str, file_id:
         return mp3_out
 
     video_streams = [f for f in adaptive if str(f.get("mimeType", "")).startswith("video/")]
-    # Prefer <= requested quality, sorted highest first (MP4 preferred for fast muxing)
     eligible = [v for v in video_streams if int(v.get("height") or 0) <= quality] or video_streams
     eligible.sort(
         key=lambda x: (
@@ -153,11 +169,9 @@ def _download_youtube(url: str, mode: str, quality: int, temp_dir: str, file_id:
 
 
 def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
-    # 1. Dedicated YouTube Engine (Isolated so other platforms never break)
     if _is_youtube(url):
         return _analyze_youtube(url)
 
-    # 2. Standard Engine for Facebook, Instagram, TikTok, X, etc.
     cookie_path = _write_temp_cookie(cookie_text)
     ydl_opts: Dict[str, Any] = {
         "quiet": True,
