@@ -30,10 +30,10 @@ def _extract_yt_id(url: str) -> Optional[str]:
 
 def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
     piped_nodes = [
+        "https://pipedapi.adminforge.de",
+        "https://api.piped.private.coffee",
+        "https://pipedapi.ducks.party",
         "https://pipedapi.kavin.rocks",
-        "https://pipedapi.tokhmi.xyz",
-        "https://pipedapi.moomoo.me",
-        "https://api-piped.mha.fi",
     ]
     for node in piped_nodes:
         try:
@@ -60,7 +60,7 @@ def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
         "https://inv.nadeko.net",
         "https://invidious.nerdvpn.de",
         "https://invidious.privacyredirect.com",
-        "https://yt.artemislena.eu",
+        "https://yewtu.be",
     ]
     for node in inv_nodes:
         try:
@@ -108,12 +108,11 @@ def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
 def _download_via_relays(url: str, vid_id: Optional[str], mode: str, quality: int, out_dir: str, file_id: str) -> Optional[str]:
     is_audio = mode == "audio"
 
-    # 1. Try Cobalt API nodes (supports 1080p & MP3)
     cobalt_nodes = [
         "https://cobalt-api.kwiatekmiki.com/",
-        "https://api.cobalt.tools/",
         "https://cobalt.canine.tools/",
-        "https://co.wuk.sh/",
+        "https://cobalt-backend.canine.tools/",
+        "https://api.cobalt.tools/",
     ]
     payload = json.dumps({
         "url": url,
@@ -148,13 +147,12 @@ def _download_via_relays(url: str, vid_id: Optional[str], mode: str, quality: in
         except Exception:
             continue
 
-    # 2. Try Piped API nodes
     if vid_id:
         piped_nodes = [
+            "https://pipedapi.adminforge.de",
+            "https://api.piped.private.coffee",
+            "https://pipedapi.ducks.party",
             "https://pipedapi.kavin.rocks",
-            "https://pipedapi.tokhmi.xyz",
-            "https://pipedapi.moomoo.me",
-            "https://api-piped.mha.fi",
         ]
         for node in piped_nodes:
             try:
@@ -193,15 +191,7 @@ def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[s
     attempts = []
 
     if is_yt:
-        # 1. Cookie-free VR/TV clients first (bypasses web format blocks)
-        attempts.append({
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "ffmpeg_location": FFMPEG_PATH,
-            "extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}},
-        })
-        # 2. Cookie-authenticated mweb/web fallback
+        # 1. Cookie-authenticated mweb/web first when fresh cookies are provided
         if cookie_path:
             attempts.append({
                 "quiet": True,
@@ -211,8 +201,15 @@ def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[s
                 "cookiefile": cookie_path,
                 "extractor_args": {"youtube": {"player_client": ["mweb", "web"]}},
             })
+        # 2. Cookie-free VR/TV fallback
+        attempts.append({
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ffmpeg_location": FFMPEG_PATH,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}},
+        })
     else:
-        # Non-YouTube platforms (Facebook, TikTok, Instagram, X)
         opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
