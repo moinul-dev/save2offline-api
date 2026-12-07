@@ -10,12 +10,13 @@ FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
 
 def _write_temp_cookie(cookie_text: Optional[str]) -> Optional[str]:
-    """শুধুমাত্র প্রাইভেট Instagram/Facebook লিংকের জন্য ইউজার কুকি দিলে ব্যবহার হবে"""
-    if not cookie_text or not cookie_text.strip():
+    env_cookie = os.getenv("YOUTUBE_COOKIES") or os.getenv("DEFAULT_COOKIES") or ""
+    raw_cookie = cookie_text.strip() if (cookie_text and cookie_text.strip()) else env_cookie.strip()
+    if not raw_cookie:
         return None
     fd, path = tempfile.mkstemp(suffix=".txt", prefix="cookies_")
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-        f.write(cookie_text.strip() + "\n")
+        f.write(raw_cookie + "\n")
     return path
 
 
@@ -25,14 +26,6 @@ def _base_ydl_opts(cookie_path: Optional[str]) -> Dict[str, Any]:
         "no_warnings": True,
         "noplaylist": True,
         "ffmpeg_location": FFMPEG_PATH,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["mweb", "web"],
-            },
-            "youtubepot-bgutilhttp": {
-                "base_url": ["http://127.0.0.1:4416"]
-            },
-        },
     }
     if cookie_path:
         opts["cookiefile"] = cookie_path
