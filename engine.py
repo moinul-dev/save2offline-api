@@ -38,7 +38,7 @@ def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
     for node in piped_nodes:
         try:
             req = Request(f"{node}/streams/{vid_id}", headers={"User-Agent": "Mozilla/5.0"})
-            with urlopen(req, timeout=10) as resp:
+            with urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if data.get("title"):
                 return {
@@ -56,9 +56,36 @@ def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
         except Exception:
             continue
 
+    inv_nodes = [
+        "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
+        "https://invidious.privacyredirect.com",
+        "https://yt.artemislena.eu",
+    ]
+    for node in inv_nodes:
+        try:
+            req = Request(f"{node}/api/v1/videos/{vid_id}", headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("title"):
+                return {
+                    "status": "success",
+                    "title": data.get("title"),
+                    "uploader": data.get("author") or "YouTube",
+                    "platform": "YouTube",
+                    "duration": int(data.get("lengthSeconds") or 0),
+                    "thumbnail": f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
+                    "resolutions": [1080, 720, 480, 360],
+                    "is_carousel": False,
+                    "carousel": [],
+                    "direct_url": "",
+                }
+        except Exception:
+            continue
+
     try:
         oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid_id}&format=json"
-        with urlopen(Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"}), timeout=8) as resp:
+        with urlopen(Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"}), timeout=6) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if data.get("title"):
             return {
@@ -78,17 +105,19 @@ def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _download_via_cobalt(url: str, mode: str, quality: int, out_dir: str, file_id: str) -> Optional[str]:
-    nodes = [
+def _download_via_relays(url: str, vid_id: Optional[str], mode: str, quality: int, out_dir: str, file_id: str) -> Optional[str]:
+    is_audio = mode == "audio"
+
+    # 1. Try Cobalt API nodes (supports 1080p & MP3)
+    cobalt_nodes = [
         "https://cobalt-api.kwiatekmiki.com/",
         "https://api.cobalt.tools/",
         "https://cobalt.canine.tools/",
         "https://co.wuk.sh/",
     ]
-    is_audio = mode == "audio"
     payload = json.dumps({
         "url": url,
-        "videoQuality": str(quality if quality in [1080, 720, 480, 360] else 720),
+        "videoQuality": str(quality if quality in [1080, 720, 480, 360] else 1080),
         "audioFormat": "mp3",
         "downloadMode": "audio" if is_audio else "auto",
         "filenameStyle": "basic",
@@ -99,10 +128,10 @@ def _download_via_cobalt(url: str, mode: str, quality: int, out_dir: str, file_i
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
-    for node in nodes:
+    for node in cobalt_nodes:
         try:
             req = Request(node, data=payload, headers=headers, method="POST")
-            with urlopen(req, timeout=14) as resp:
+            with urlopen(req, timeout=12) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             stream_url = data.get("url") or (data.get("picker")[0].get("url") if data.get("picker") else None)
             if stream_url and stream_url.startswith("http"):
@@ -118,32 +147,81 @@ def _download_via_cobalt(url: str, mode: str, quality: int, out_dir: str, file_i
                     return out_file
         except Exception:
             continue
+
+    # 2. Try Piped API nodes
+    if vid_id:
+        piped_nodes = [
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi.tokhmi.xyz",
+            "https://pipedapi.moomoo.me",
+            "https://api-piped.mha.fi",
+        ]
+        for node in piped_nodes:
+            try:
+                req = Request(f"{node}/streams/{vid_id}", headers={"User-Agent": "Mozilla/5.0"})
+                with urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                stream_url, ext = None, ".mp4"
+                if is_audio:
+                    astreams = data.get("audioStreams") or []
+                    if astreams:
+                        astreams.sort(key=lambda x: int(x.get("bitrate") or 0), reverse=True)
+                        stream_url, ext = astreams[0].get("url"), ".m4a"
+                else:
+                    vstreams = [v for v in (data.get("videoStreams") or []) if not v.get("videoOnly")]
+                    if vstreams:
+                        vstreams.sort(key=lambda x: abs(int(re.sub(r'\D', '', str(x.get("quality", "720"))) or 720) - quality))
+                        stream_url = vstreams[0].get("url")
+                if stream_url and stream_url.startswith("http"):
+                    out_file = os.path.join(out_dir, f"{file_id}_pip{ext}")
+                    with urlopen(Request(stream_url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60) as dl, open(out_file, "wb") as f:
+                        while True:
+                            chunk = dl.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                    if os.path.exists(out_file) and os.path.getsize(out_file) > 2048:
+                        return out_file
+            except Exception:
+                continue
+
     return None
 
 
-def _build_opts(cookie_path: Optional[str], client_list: List[str]) -> Dict[str, Any]:
-    opts: Dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "ffmpeg_location": FFMPEG_PATH,
-        "js_runtimes": {"node": {}},
-        "extractor_args": {
-            "youtube": {
-                "player_client": client_list,
-            }
-        },
-    }
-    if cookie_path:
-        opts["cookiefile"] = cookie_path
-    return opts
-
-
 def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[str], download: bool = False):
+    is_yt = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
     attempts = []
-    if cookie_path:
-        attempts.append(_build_opts(cookie_path, ["web", "mweb"]))
-    attempts.append(_build_opts(None, ["android_vr", "ios", "tv"]))
+
+    if is_yt:
+        # 1. Cookie-free VR/TV clients first (bypasses web format blocks)
+        attempts.append({
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ffmpeg_location": FFMPEG_PATH,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}},
+        })
+        # 2. Cookie-authenticated mweb/web fallback
+        if cookie_path:
+            attempts.append({
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "ffmpeg_location": FFMPEG_PATH,
+                "cookiefile": cookie_path,
+                "extractor_args": {"youtube": {"player_client": ["mweb", "web"]}},
+            })
+    else:
+        # Non-YouTube platforms (Facebook, TikTok, Instagram, X)
+        opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ffmpeg_location": FFMPEG_PATH,
+        }
+        if cookie_path:
+            opts["cookiefile"] = cookie_path
+        attempts.append(opts)
 
     errors = []
     for opts in attempts:
@@ -165,7 +243,7 @@ def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
     is_yt = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
     try:
         try:
-            info = _extract_ytdlp(url, {"extract_flat": False}, cookie_path, download=False)
+            info = _extract_ytdlp(url, {}, cookie_path, download=False)
         except Exception as e:
             if is_yt:
                 vid_id = _extract_yt_id(url)
@@ -233,6 +311,7 @@ def process_download(
     file_id = uuid.uuid4().hex[:10]
     raw_template = os.path.join(temp_dir, f"{file_id}.%(ext)s")
     is_yt = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
+    vid_id = _extract_yt_id(url) if is_yt else None
 
     extra: Dict[str, Any] = {
         "outtmpl": raw_template,
@@ -258,8 +337,8 @@ def process_download(
             _extract_ytdlp(url, extra, cookie_path, download=True)
         except Exception as e:
             if is_yt:
-                cob_file = _download_via_cobalt(url, mode, quality, temp_dir, file_id)
-                if not cob_file:
+                relay_file = _download_via_relays(url, vid_id, mode, quality, temp_dir, file_id)
+                if not relay_file:
                     raise e
             else:
                 raise e
@@ -269,6 +348,12 @@ def process_download(
             raise RuntimeError("মিডিয়া ফাইলটি ডাউনলোড করা সম্ভব হয়নি।")
 
         input_path = os.path.join(temp_dir, downloaded_files[0])
+
+        if mode == "audio" and not input_path.endswith(".mp3"):
+            mp3_path = os.path.join(temp_dir, f"{file_id}.mp3")
+            subprocess.run([FFMPEG_PATH, "-y", "-i", input_path, "-vn", "-ab", "320k", mp3_path], check=True)
+            os.remove(input_path)
+            return mp3_path
 
         if mode == "gif":
             gif_path = os.path.join(temp_dir, f"{file_id}.gif")
