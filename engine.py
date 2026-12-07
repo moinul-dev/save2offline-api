@@ -28,14 +28,15 @@ def _extract_yt_id(url: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def _analyze_via_piped(vid_id: str) -> Optional[Dict[str, Any]]:
-    nodes = [
+def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
+    # 1. Try Piped nodes
+    piped_nodes = [
         "https://pipedapi.kavin.rocks",
         "https://pipedapi.tokhmi.xyz",
         "https://pipedapi.moomoo.me",
         "https://api-piped.mha.fi",
     ]
-    for node in nodes:
+    for node in piped_nodes:
         try:
             req = Request(f"{node}/streams/{vid_id}", headers={"User-Agent": "Mozilla/5.0"})
             with urlopen(req, timeout=10) as resp:
@@ -55,6 +56,55 @@ def _analyze_via_piped(vid_id: str) -> Optional[Dict[str, Any]]:
                 }
         except Exception:
             continue
+
+    # 2. Try Invidious nodes
+    inv_nodes = [
+        "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
+        "https://invidious.privacyredirect.com",
+        "https://yt.artemislena.eu",
+    ]
+    for node in inv_nodes:
+        try:
+            req = Request(f"{node}/api/v1/videos/{vid_id}", headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("title"):
+                return {
+                    "status": "success",
+                    "title": data.get("title"),
+                    "uploader": data.get("author") or "YouTube",
+                    "platform": "YouTube",
+                    "duration": int(data.get("lengthSeconds") or 0),
+                    "thumbnail": f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
+                    "resolutions": [1080, 720, 480, 360],
+                    "is_carousel": False,
+                    "carousel": [],
+                    "direct_url": "",
+                }
+        except Exception:
+            continue
+
+    # 3. Try YouTube oEmbed fallback
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid_id}&format=json"
+        with urlopen(Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"}), timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("title"):
+            return {
+                "status": "success",
+                "title": data.get("title"),
+                "uploader": data.get("author_name") or "YouTube",
+                "platform": "YouTube",
+                "duration": 0,
+                "thumbnail": data.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
+                "resolutions": [1080, 720, 480, 360],
+                "is_carousel": False,
+                "carousel": [],
+                "direct_url": "",
+            }
+    except Exception:
+        pass
     return None
 
 
@@ -101,27 +151,29 @@ def _download_via_cobalt(url: str, mode: str, quality: int, out_dir: str, file_i
     return None
 
 
-def _build_opts(cookie_path: Optional[str], use_cookies: bool = True) -> Dict[str, Any]:
+def _build_opts(cookie_path: Optional[str], client_list: List[str]) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "ffmpeg_location": FFMPEG_PATH,
-        "js_runtimes": {"node": {}},
+        "extractor_args": {
+            "youtube": {
+                "player_client": client_list,
+                "skip": ["webpage", "configs"],
+            }
+        },
     }
-    if use_cookies and cookie_path:
+    if cookie_path:
         opts["cookiefile"] = cookie_path
-        opts["extractor_args"] = {"youtube": {"player_client": ["web", "mweb"]}}
-    else:
-        opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "ios"]}}
     return opts
 
 
 def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[str], download: bool = False):
     attempts = []
     if cookie_path:
-        attempts.append(_build_opts(cookie_path, use_cookies=True))
-    attempts.append(_build_opts(None, use_cookies=False))
+        attempts.append(_build_opts(cookie_path, ["mweb", "tv"]))
+    attempts.append(_build_opts(None, ["android_vr", "ios"]))
 
     errors = []
     for opts in attempts:
@@ -148,9 +200,9 @@ def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
             if is_yt:
                 vid_id = _extract_yt_id(url)
                 if vid_id:
-                    piped_res = _analyze_via_piped(vid_id)
-                    if piped_res:
-                        return piped_res
+                    relay_res = _analyze_via_relays(vid_id)
+                    if relay_res:
+                        return relay_res
             raise e
 
         entries = info.get("entries")
