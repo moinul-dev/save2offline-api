@@ -1,7 +1,6 @@
 fastapi
 uvicorn[standard]
---pre
-yt-dlp[default]
+https://github.com/yt-dlp/yt-dlp/archive/master.tar.gz
 imageio-ffmpeg
 pydantic
 python-multipart
