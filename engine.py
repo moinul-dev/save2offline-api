@@ -29,6 +29,7 @@ def _extract_yt_id(url: str) -> Optional[str]:
 
 
 def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
+    # 1. Try active Piped instances
     piped_nodes = [
         "https://pipedapi.adminforge.de",
         "https://api.piped.private.coffee",
@@ -56,33 +57,7 @@ def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
         except Exception:
             continue
 
-    inv_nodes = [
-        "https://inv.nadeko.net",
-        "https://invidious.nerdvpn.de",
-        "https://invidious.privacyredirect.com",
-        "https://yewtu.be",
-    ]
-    for node in inv_nodes:
-        try:
-            req = Request(f"{node}/api/v1/videos/{vid_id}", headers={"User-Agent": "Mozilla/5.0"})
-            with urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            if data.get("title"):
-                return {
-                    "status": "success",
-                    "title": data.get("title"),
-                    "uploader": data.get("author") or "YouTube",
-                    "platform": "YouTube",
-                    "duration": int(data.get("lengthSeconds") or 0),
-                    "thumbnail": f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
-                    "resolutions": [1080, 720, 480, 360],
-                    "is_carousel": False,
-                    "carousel": [],
-                    "direct_url": "",
-                }
-        except Exception:
-            continue
-
+    # 2. Try YouTube oEmbed (always works from any IP)
     try:
         oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid_id}&format=json"
         with urlopen(Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"}), timeout=6) as resp:
@@ -108,6 +83,7 @@ def _analyze_via_relays(vid_id: str) -> Optional[Dict[str, Any]]:
 def _download_via_relays(url: str, vid_id: Optional[str], mode: str, quality: int, out_dir: str, file_id: str) -> Optional[str]:
     is_audio = mode == "audio"
 
+    # 1. Cobalt API nodes
     cobalt_nodes = [
         "https://cobalt-api.kwiatekmiki.com/",
         "https://cobalt.canine.tools/",
@@ -130,7 +106,7 @@ def _download_via_relays(url: str, vid_id: Optional[str], mode: str, quality: in
     for node in cobalt_nodes:
         try:
             req = Request(node, data=payload, headers=headers, method="POST")
-            with urlopen(req, timeout=12) as resp:
+            with urlopen(req, timeout=14) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             stream_url = data.get("url") or (data.get("picker")[0].get("url") if data.get("picker") else None)
             if stream_url and stream_url.startswith("http"):
@@ -147,6 +123,7 @@ def _download_via_relays(url: str, vid_id: Optional[str], mode: str, quality: in
         except Exception:
             continue
 
+    # 2. Piped API nodes
     if vid_id:
         piped_nodes = [
             "https://pipedapi.adminforge.de",
@@ -191,7 +168,15 @@ def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[s
     attempts = []
 
     if is_yt:
-        # 1. Cookie-authenticated mweb/web first when fresh cookies are provided
+        # 1. Cookie-free PO-Token-exempt clients (android_vr + ios)
+        attempts.append({
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "ffmpeg_location": FFMPEG_PATH,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "ios"]}},
+        })
+        # 2. Cookie-authenticated TV client (never requires PO Token)
         if cookie_path:
             attempts.append({
                 "quiet": True,
@@ -199,16 +184,18 @@ def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[s
                 "noplaylist": True,
                 "ffmpeg_location": FFMPEG_PATH,
                 "cookiefile": cookie_path,
-                "extractor_args": {"youtube": {"player_client": ["mweb", "web"]}},
+                "extractor_args": {"youtube": {"player_client": ["tv_embedded", "tv"]}},
             })
-        # 2. Cookie-free VR/TV fallback
-        attempts.append({
+        # 3. Default auto client fallback (no player_client override)
+        default_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "ffmpeg_location": FFMPEG_PATH,
-            "extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}},
-        })
+        }
+        if cookie_path:
+            default_opts["cookiefile"] = cookie_path
+        attempts.append(default_opts)
     else:
         opts: Dict[str, Any] = {
             "quiet": True,
@@ -232,7 +219,7 @@ def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[s
         except Exception as e:
             errors.append(str(e))
             continue
-    raise RuntimeError(errors[0] if errors else "ভিডিও ফরম্যাট লোড করা সম্ভব হয়নি।")
+    raise RuntimeError(errors[-1] if errors else "ভিডিও ফরম্যাট লোড করা সম্ভব হয়নি।")
 
 
 def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
@@ -316,7 +303,7 @@ def process_download(
     }
 
     if mode == "audio":
-        extra["format"] = "ba/b"
+        extra["format"] = "bestaudio/best"
         extra["postprocessors"] = [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
@@ -324,9 +311,9 @@ def process_download(
         }]
     else:
         extra["format"] = (
-            f"bv*[height<={quality}]+ba/"
-            f"b[height<={quality}]/"
-            f"bv*+ba/b"
+            f"bestvideo[height<={quality}]+bestaudio/"
+            f"best[height<={quality}]/"
+            f"bestvideo+bestaudio/best"
         )
 
     try:
