@@ -8,33 +8,42 @@ import imageio_ffmpeg
 
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
+
 def _write_temp_cookie(cookie_text: Optional[str]) -> Optional[str]:
-    """ইউজার বা এনভায়রনমেন্ট থেকে পাওয়া Netscape কুকি টেম্পোরারি ফাইলে লেখে"""
-    raw_cookie = cookie_text.strip() if cookie_text else os.getenv("DEFAULT_COOKIES", "").strip()
+    """ইউজার কুকি দিলে সেটি নেবে, নাহলে Render-এর YOUTUBE_COOKIES বা DEFAULT_COOKIES ব্যবহার করবে"""
+    env_cookie = os.getenv("YOUTUBE_COOKIES") or os.getenv("DEFAULT_COOKIES") or ""
+    raw_cookie = cookie_text.strip() if (cookie_text and cookie_text.strip()) else env_cookie.strip()
     if not raw_cookie:
         return None
     fd, path = tempfile.mkstemp(suffix=".txt", prefix="cookies_")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(raw_cookie)
+        f.write(raw_cookie + "\n")
     return path
+
 
 def _base_ydl_opts(cookie_path: Optional[str]) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "noplaylist": True,
         "ffmpeg_location": FFMPEG_PATH,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web"]
+                "player_client": ["android", "ios", "web"]
             }
         },
         "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Mobile Safari/537.36"
+            )
         },
     }
     if cookie_path:
         opts["cookiefile"] = cookie_path
     return opts
+
 
 def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
     """যেকোনো পাবলিক/প্রাইভেট লিংক বিশ্লেষণ করে ভিডিও, অডিও ও ফটো ক্যারোসেল বের করে"""
@@ -90,6 +99,7 @@ def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
         if cookie_path and os.path.exists(cookie_path):
             os.remove(cookie_path)
 
+
 def process_download(
     url: str,
     mode: str = "video",
@@ -98,7 +108,7 @@ def process_download(
     end_time: Optional[str] = None,
     cookie_text: Optional[str] = None
 ) -> str:
-    """ভিডিও (অডিওসহ মার্জ করা), MP3, GIF অথবা ট্রিম করা ক্লিপ জেনারেট করে ফাইলের পাথ দেয়"""
+    """ভিডিও (অডিওসহ মার্জ করা), MP3, GIF অথবা ট্রিম করা ক্লিপ জেনারেট করে ফাইলের পাথ দেয়"""
     cookie_path = _write_temp_cookie(cookie_text)
     temp_dir = tempfile.mkdtemp(prefix="s2o_")
     file_id = uuid.uuid4().hex[:10]
@@ -116,7 +126,11 @@ def process_download(
             "preferredquality": "320",
         }]
     else:
-        ydl_opts["format"] = f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/best"
+        ydl_opts["format"] = (
+            f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={quality}]+bestaudio/"
+            f"best[height<={quality}][ext=mp4]/best"
+        )
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -124,7 +138,7 @@ def process_download(
 
         downloaded_files = os.listdir(temp_dir)
         if not downloaded_files:
-            raise RuntimeError("মিডিয়া ফাইলটি ডাউনলোড করা সম্ভব হয়নি। প্রাইভেট লিংক হলে কুকি চেক করুন।")
+            raise RuntimeError("মিডিয়া ফাইলটি ডাউনলোড করা সম্ভব হয়নি। প্রাইভেট লিংক হলে কুকি চেক করুন।")
 
         input_path = os.path.join(temp_dir, downloaded_files[0])
 
