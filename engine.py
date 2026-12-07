@@ -16,7 +16,7 @@ def _write_temp_cookie(cookie_text: Optional[str]) -> Optional[str]:
     if not raw_cookie:
         return None
     fd, path = tempfile.mkstemp(suffix=".txt", prefix="cookies_")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(raw_cookie + "\n")
     return path
 
@@ -29,7 +29,7 @@ def _base_ydl_opts(cookie_path: Optional[str]) -> Dict[str, Any]:
         "ffmpeg_location": FFMPEG_PATH,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios", "web"]
+                "player_client": ["android", "ios", "tv_embedded"]
             }
         },
         "http_headers": {
