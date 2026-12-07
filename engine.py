@@ -26,10 +26,11 @@ def _base_ydl_opts(cookie_path: Optional[str]) -> Dict[str, Any]:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "ignore_no_formats_error": True,
         "ffmpeg_location": FFMPEG_PATH,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios", "tv_embedded"]
+                "player_client": ["tv_embedded", "mweb", "android"]
             }
         },
         "http_headers": {
@@ -54,6 +55,9 @@ def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
+
+        if not info:
+            raise RuntimeError("লিংক থেকে কোনো মিডিয়া তথ্য পাওয়া যায়নি।")
 
         entries = info.get("entries")
         carousel_items: List[Dict[str, Any]] = []
@@ -81,7 +85,7 @@ def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
 
         sorted_res = sorted(list(resolutions), reverse=True)
         if not sorted_res:
-            sorted_res = [1080, 720, 480]
+            sorted_res = [1080, 720, 480, 360]
 
         return {
             "status": "success",
@@ -115,11 +119,12 @@ def process_download(
     raw_template = os.path.join(temp_dir, f"{file_id}.%(ext)s")
 
     ydl_opts = _base_ydl_opts(cookie_path)
+    ydl_opts["ignore_no_formats_error"] = False
     ydl_opts["outtmpl"] = raw_template
     ydl_opts["merge_output_format"] = "mp4"
 
     if mode == "audio":
-        ydl_opts["format"] = "bestaudio/best"
+        ydl_opts["format"] = "ba/b"
         ydl_opts["postprocessors"] = [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
@@ -127,9 +132,9 @@ def process_download(
         }]
     else:
         ydl_opts["format"] = (
-            f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<={quality}]+bestaudio/"
-            f"best[height<={quality}][ext=mp4]/best"
+            f"bv*[height<={quality}]+ba/"
+            f"b[height<={quality}]/"
+            f"bv*+ba/b"
         )
 
     try:
@@ -138,7 +143,7 @@ def process_download(
 
         downloaded_files = os.listdir(temp_dir)
         if not downloaded_files:
-            raise RuntimeError("মিডিয়া ফাইলটি ডাউনলোড করা সম্ভব হয়নি। প্রাইভেট লিংক হলে কুকি চেক করুন।")
+            raise RuntimeError("মিডিয়া ফাইলটি ডাউনলোড করা সম্ভব হয়নি।")
 
         input_path = os.path.join(temp_dir, downloaded_files[0])
 
