@@ -1,7 +1,10 @@
 import os
+import re
+import json
 import uuid
 import tempfile
 import subprocess
+from urllib.request import Request, urlopen
 from typing import Optional, Dict, Any, List
 import yt_dlp
 import imageio_ffmpeg
@@ -20,6 +23,84 @@ def _write_temp_cookie(cookie_text: Optional[str]) -> Optional[str]:
     return path
 
 
+def _extract_yt_id(url: str) -> Optional[str]:
+    m = re.search(r'(?:v=|/shorts/|youtu\.be/|/embed/|/live/)([0-9A-Za-z_-]{11})', url)
+    return m.group(1) if m else None
+
+
+def _analyze_via_piped(vid_id: str) -> Optional[Dict[str, Any]]:
+    nodes = [
+        "https://pipedapi.kavin.rocks",
+        "https://pipedapi.tokhmi.xyz",
+        "https://pipedapi.moomoo.me",
+        "https://api-piped.mha.fi",
+    ]
+    for node in nodes:
+        try:
+            req = Request(f"{node}/streams/{vid_id}", headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("title"):
+                return {
+                    "status": "success",
+                    "title": data.get("title"),
+                    "uploader": data.get("uploader") or "YouTube",
+                    "platform": "YouTube",
+                    "duration": int(data.get("duration") or 0),
+                    "thumbnail": data.get("thumbnailUrl") or f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
+                    "resolutions": [1080, 720, 480, 360],
+                    "is_carousel": False,
+                    "carousel": [],
+                    "direct_url": "",
+                }
+        except Exception:
+            continue
+    return None
+
+
+def _download_via_cobalt(url: str, mode: str, quality: int, out_dir: str, file_id: str) -> Optional[str]:
+    nodes = [
+        "https://cobalt-api.kwiatekmiki.com/",
+        "https://api.cobalt.tools/",
+        "https://cobalt.canine.tools/",
+        "https://co.wuk.sh/",
+    ]
+    is_audio = mode == "audio"
+    payload = json.dumps({
+        "url": url,
+        "videoQuality": str(quality if quality in [1080, 720, 480, 360] else 720),
+        "audioFormat": "mp3",
+        "downloadMode": "audio" if is_audio else "auto",
+        "filenameStyle": "basic",
+        "youtubeVideoCodec": "h264",
+    }).encode("utf-8")
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    for node in nodes:
+        try:
+            req = Request(node, data=payload, headers=headers, method="POST")
+            with urlopen(req, timeout=14) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            stream_url = data.get("url") or (data.get("picker")[0].get("url") if data.get("picker") else None)
+            if stream_url and stream_url.startswith("http"):
+                ext = ".mp3" if is_audio else ".mp4"
+                out_file = os.path.join(out_dir, f"{file_id}_cob{ext}")
+                with urlopen(Request(stream_url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60) as dl, open(out_file, "wb") as f:
+                    while True:
+                        chunk = dl.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                if os.path.exists(out_file) and os.path.getsize(out_file) > 2048:
+                    return out_file
+        except Exception:
+            continue
+    return None
+
+
 def _build_opts(cookie_path: Optional[str], use_cookies: bool = True) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
@@ -30,27 +111,19 @@ def _build_opts(cookie_path: Optional[str], use_cookies: bool = True) -> Dict[st
     }
     if use_cookies and cookie_path:
         opts["cookiefile"] = cookie_path
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["web", "mweb"]
-            }
-        }
+        opts["extractor_args"] = {"youtube": {"player_client": ["web", "mweb"]}}
     else:
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android_vr", "ios", "tv"]
-            }
-        }
+        opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "ios"]}}
     return opts
 
 
-def _extract_with_fallback(url: str, base_extra: Dict[str, Any], cookie_path: Optional[str], download: bool = False):
+def _extract_ytdlp(url: str, base_extra: Dict[str, Any], cookie_path: Optional[str], download: bool = False):
     attempts = []
     if cookie_path:
         attempts.append(_build_opts(cookie_path, use_cookies=True))
     attempts.append(_build_opts(None, use_cookies=False))
 
-    last_err = None
+    errors = []
     for opts in attempts:
         run_opts = dict(opts)
         run_opts.update(base_extra)
@@ -60,15 +133,25 @@ def _extract_with_fallback(url: str, base_extra: Dict[str, Any], cookie_path: Op
                 if info:
                     return info
         except Exception as e:
-            last_err = e
+            errors.append(str(e))
             continue
-    raise last_err or RuntimeError("ভিডিও ফরম্যাট লোড করা সম্ভব হয়নি।")
+    raise RuntimeError(errors[0] if errors else "ভিডিও ফরম্যাট লোড করা সম্ভব হয়নি।")
 
 
 def analyze_url(url: str, cookie_text: Optional[str] = None) -> Dict[str, Any]:
     cookie_path = _write_temp_cookie(cookie_text)
+    is_yt = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
     try:
-        info = _extract_with_fallback(url, {"extract_flat": False}, cookie_path, download=False)
+        try:
+            info = _extract_ytdlp(url, {"extract_flat": False}, cookie_path, download=False)
+        except Exception as e:
+            if is_yt:
+                vid_id = _extract_yt_id(url)
+                if vid_id:
+                    piped_res = _analyze_via_piped(vid_id)
+                    if piped_res:
+                        return piped_res
+            raise e
 
         entries = info.get("entries")
         carousel_items: List[Dict[str, Any]] = []
@@ -127,6 +210,7 @@ def process_download(
     temp_dir = tempfile.mkdtemp(prefix="s2o_")
     file_id = uuid.uuid4().hex[:10]
     raw_template = os.path.join(temp_dir, f"{file_id}.%(ext)s")
+    is_yt = any(d in url.lower() for d in ("youtube.com", "youtu.be"))
 
     extra: Dict[str, Any] = {
         "outtmpl": raw_template,
@@ -148,7 +232,15 @@ def process_download(
         )
 
     try:
-        _extract_with_fallback(url, extra, cookie_path, download=True)
+        try:
+            _extract_ytdlp(url, extra, cookie_path, download=True)
+        except Exception as e:
+            if is_yt:
+                cob_file = _download_via_cobalt(url, mode, quality, temp_dir, file_id)
+                if not cob_file:
+                    raise e
+            else:
+                raise e
 
         downloaded_files = os.listdir(temp_dir)
         if not downloaded_files:
