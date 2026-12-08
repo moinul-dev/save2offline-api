@@ -6,7 +6,6 @@ import tempfile
 import subprocess
 from typing import Optional
 import yt_dlp
-from yt_dlp.utils import download_range_func
 import imageio_ffmpeg
 
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
@@ -33,7 +32,11 @@ def _parse_time_to_seconds(time_str: Optional[str]) -> Optional[float]:
 
 
 def _write_cookie_file(temp_dir: str, cookie_text: Optional[str]) -> Optional[str]:
-    raw = cookie_text or os.environ.get("DEFAULT_COOKIES", "")
+    raw = (
+        cookie_text
+        or os.environ.get("YOUTUBE_COOKIES", "")
+        or os.environ.get("DEFAULT_COOKIES", "")
+    )
     if not raw or not raw.strip():
         return None
     cookie_path = os.path.join(temp_dir, "cookies.txt")
@@ -50,9 +53,10 @@ def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
         "ffmpeg_location": FFMPEG_PATH,
         "geo_bypass": True,
         "nocheckcertificate": True,
+        # Bypass Render server IP bot-check without requiring cookies
         "extractor_args": {
             "youtube": {
-                "player_client": ["ios", "web"],
+                "player_client": ["android_vr", "tv_embedded", "android"],
             }
         },
     }
@@ -94,54 +98,7 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def _ensure_aac_mp4(input_path: str, output_path: str) -> str:
-    """Guarantees universal H.264 video + AAC audio so Shorts & mobile devices always have sound."""
-    cmd = [
-        FFMPEG_PATH,
-        "-y",
-        "-i",
-        input_path,
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-ar",
-        "44100",
-        "-movflags",
-        "+faststart",
-        output_path,
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if res.returncode != 0:
-        # Fallback full re-encode if video stream is VP9/AV1 inside webm/mkv
-        cmd_reencode = [
-            FFMPEG_PATH,
-            "-y",
-            "-i",
-            input_path,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "23",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "44100",
-            "-movflags",
-            "+faststart",
-            output_path,
-        ]
-        subprocess.run(cmd_reencode, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return output_path
-
-
-def _trim_with_ffmpeg(
+def _process_with_ffmpeg(
     input_path: str,
     output_path: str,
     start_sec: Optional[float],
@@ -173,6 +130,7 @@ def _trim_with_ffmpeg(
             output_path,
         ]
     else:
+        # Force H.264 video + AAC audio so Shorts & trimmed clips ALWAYS have sound
         cmd += [
             "-c:v",
             "libx264",
@@ -217,59 +175,29 @@ def process_download(
 
     opts = _base_ydl_opts(cookie_path)
     uid = uuid.uuid4().hex[:8]
-    outtmpl = os.path.join(temp_dir, f"raw_{uid}.%(ext)s")
-    opts["outtmpl"] = outtmpl
+    opts["outtmpl"] = os.path.join(temp_dir, f"raw_{uid}.%(ext)s")
 
     if mode == "audio":
         opts["format"] = "bestaudio/best"
-        if not has_trim:
-            opts["postprocessors"] = [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "320",
-                }
-            ]
     else:
-        # Strictly require audio+video merge (never download silent video-only stream)
+        # Download merged video+audio (fallback to single combined stream 'best')
         opts["format"] = (
             f"bestvideo[height<={quality}]+bestaudio/"
             f"best[height<={quality}]/best"
         )
-        opts["merge_output_format"] = "mp4"
+        opts["merge_output_format"] = "mkv"
 
-    used_range = False
-    if has_trim:
-        s_val = start_sec if start_sec is not None else 0.0
-        e_val = end_sec if end_sec is not None else float("inf")
-        try:
-            range_opts = dict(opts)
-            range_opts["download_ranges"] = download_range_func(None, [(s_val, e_val)])
-            range_opts["force_keyframes_at_cuts"] = True
-            with yt_dlp.YoutubeDL(range_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if "entries" in info and info["entries"]:
-                    info = info["entries"][0]
-                downloaded_path = ydl.prepare_filename(info)
-            used_range = True
-        except Exception:
-            used_range = False
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
 
-    if not used_range:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            downloaded_path = ydl.prepare_filename(info)
-
+    # Find the actual downloaded file in temp_dir
     actual_file = None
-    if os.path.exists(downloaded_path):
-        actual_file = downloaded_path
-    else:
-        for fname in os.listdir(temp_dir):
-            if fname.startswith(f"raw_{uid}"):
-                actual_file = os.path.join(temp_dir, fname)
-                break
+    for fname in os.listdir(temp_dir):
+        if fname.startswith(f"raw_{uid}"):
+            actual_file = os.path.join(temp_dir, fname)
+            break
 
     if not actual_file or not os.path.exists(actual_file):
         raise FileNotFoundError("Media download failed before post-processing.")
@@ -278,20 +206,9 @@ def process_download(
     if not safe_title:
         safe_title = "Save2Offline_Media"
 
-    if (has_trim and not used_range) or mode == "gif":
-        ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
-        final_path = os.path.join(temp_dir, f"{safe_title}_trimmed.{ext}")
-        return _trim_with_ffmpeg(actual_file, final_path, start_sec, end_sec, mode)
-
-    if mode == "video":
-        suffix = "_trimmed" if has_trim else ""
-        final_path = os.path.join(temp_dir, f"{safe_title}{suffix}.mp4")
-        return _ensure_aac_mp4(actual_file, final_path)
-
-    final_ext = os.path.splitext(actual_file)[1] or ".mp3"
+    ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
     suffix = "_trimmed" if has_trim else ""
-    final_path = os.path.join(temp_dir, f"{safe_title}{suffix}{final_ext}")
-    if actual_file != final_path:
-        os.replace(actual_file, final_path)
+    final_path = os.path.join(temp_dir, f"{safe_title}{suffix}.{ext}")
 
-    return final_path
+    # Always run FFmpeg to guarantee AAC audio, MP4 compatibility, and exact trimming
+    return _process_with_ffmpeg(actual_file, final_path, start_sec, end_sec, mode)
