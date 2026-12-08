@@ -69,6 +69,19 @@ def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
     return opts
 
 
+def _download_stream_to_file(stream_url: str, dest_path: str) -> str:
+    """Downloads a media stream locally via requests so FFmpeg never fails on HTTP seeking."""
+    with requests.get(stream_url, stream=True, timeout=60) as r:
+        r.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    f.write(chunk)
+    if not os.path.exists(dest_path) or os.path.getsize(dest_path) < 1024:
+        raise RuntimeError("Downloaded stream file was empty or blocked.")
+    return dest_path
+
+
 def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
     temp_dir = tempfile.mkdtemp(prefix="s2o_info_")
     try:
@@ -110,11 +123,11 @@ def _process_youtube_streams(
     start_sec: Optional[float],
     end_sec: Optional[float],
 ) -> str:
-    """Fetches separate best video + best audio streams from Worker /streams and merges/trims with FFmpeg."""
+    """Fetches stream URLs from Worker /streams, saves locally, and merges/trims with FFmpeg."""
     res = requests.post(
         f"{YT_RELAY_BASE}/streams",
         json={"videoId": video_id, "quality": quality},
-        timeout=25,
+        timeout=30,
     )
     data = res.json()
     if not data.get("ok") or not data.get("videoUrl"):
@@ -143,10 +156,12 @@ def _process_youtube_streams(
 
     if mode == "audio":
         audio_target = data.get("audioUrl") or data.get("videoUrl")
-        audio_proxy = make_proxy(audio_target)
+        local_audio = _download_stream_to_file(
+            make_proxy(audio_target), os.path.join(temp_dir, "raw_audio.bin")
+        )
         cmd = [FFMPEG_PATH, "-y"] + trim_args + [
             "-i",
-            audio_proxy,
+            local_audio,
             "-vn",
             "-acodec",
             "libmp3lame",
@@ -154,35 +169,43 @@ def _process_youtube_streams(
             "320k",
             final_path,
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg audio error: {proc.stderr[-300:]}")
         return final_path
 
-    video_proxy = make_proxy(data["videoUrl"])
+    local_video = _download_stream_to_file(
+        make_proxy(data["videoUrl"]), os.path.join(temp_dir, "raw_video.mp4")
+    )
 
     if mode == "gif":
         cmd = [FFMPEG_PATH, "-y"] + trim_args + [
             "-i",
-            video_proxy,
+            local_video,
             "-vf",
             "fps=12,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
             "-loop",
             "0",
             final_path,
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg GIF error: {proc.stderr[-300:]}")
         return final_path
 
-    # Merge separate video stream + separate audio stream so Shorts ALWAYS have sound
+    # If separate video + audio streams exist, download both locally and merge with AAC audio
     if data.get("audioUrl") and not data.get("muxed"):
-        audio_proxy = make_proxy(data["audioUrl"])
+        local_audio = _download_stream_to_file(
+            make_proxy(data["audioUrl"]), os.path.join(temp_dir, "raw_audio.m4a")
+        )
         cmd = (
             [FFMPEG_PATH, "-y"]
             + trim_args
-            + ["-i", video_proxy]
+            + ["-i", local_video]
             + trim_args
             + [
                 "-i",
-                audio_proxy,
+                local_audio,
                 "-map",
                 "0:v:0",
                 "-map",
@@ -205,12 +228,13 @@ def _process_youtube_streams(
             ]
         )
     else:
+        # Single muxed MP4 file (e.g. itag 18 or Savetube MP4): re-encode audio to AAC & keep/encode video cleanly
         cmd = (
             [FFMPEG_PATH, "-y"]
             + trim_args
             + [
                 "-i",
-                video_proxy,
+                local_video,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -229,7 +253,9 @@ def _process_youtube_streams(
             ]
         )
 
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg merge error: {proc.stderr[-300:]}")
     return final_path
 
 
@@ -283,7 +309,9 @@ def _process_with_ffmpeg(
             output_path,
         ]
 
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg error: {proc.stderr[-300:]}")
     return output_path
 
 
@@ -305,7 +333,7 @@ def process_download(
     if start_sec is not None and end_sec is not None and end_sec <= start_sec:
         raise ValueError("Trim End time must be greater than Trim Start time.")
 
-    # Any YouTube URL (Shorts or Trim) goes through Worker /streams + FFmpeg merger
+    # Any YouTube URL (Shorts or Trim) goes through Worker /streams + local file + FFmpeg
     yt_id = _extract_youtube_id(url)
     if yt_id:
         return _process_youtube_streams(
