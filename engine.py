@@ -125,7 +125,6 @@ def _trim_with_ffmpeg(
             output_path,
         ]
     else:
-        # Re-encode cleanly with H.264 + AAC so frame-accurate YouTube trimming never freezes or loses audio
         cmd += [
             "-c:v",
             "libx264",
@@ -136,7 +135,9 @@ def _trim_with_ffmpeg(
             "-c:a",
             "aac",
             "-b:a",
-            "128k",
+            "192k",
+            "-ar",
+            "44100",
             "-movflags",
             "+faststart",
             output_path,
@@ -182,13 +183,16 @@ def process_download(
                 }
             ]
     else:
-        # Prefer standard mp4/m4a streams for fast merging and reliable trimming
+        # Force video + best audio merge and encode audio as AAC so Shorts & all devices play sound
         opts["format"] = (
-            f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={quality}][vcodec^=avc]+bestaudio[acodec^=mp4a]/"
             f"bestvideo[height<={quality}]+bestaudio/"
             f"best[height<={quality}]/best"
         )
         opts["merge_output_format"] = "mp4"
+        opts["postprocessor_args"] = {
+            "merger": ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]
+        }
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -196,7 +200,6 @@ def process_download(
             info = info["entries"][0]
         downloaded_path = ydl.prepare_filename(info)
 
-    # Locate actual downloaded file in temp_dir
     actual_file = None
     if os.path.exists(downloaded_path):
         actual_file = downloaded_path
@@ -213,13 +216,11 @@ def process_download(
     if not safe_title:
         safe_title = "Save2Offline_Media"
 
-    # If GIF mode or Trim requested, run frame-accurate FFmpeg processor
     if has_trim or mode == "gif":
         ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
         final_path = os.path.join(temp_dir, f"{safe_title}_trimmed.{ext}")
         return _trim_with_ffmpeg(actual_file, final_path, start_sec, end_sec, mode)
 
-    # Otherwise rename cleanly and return untouched (keeps all existing downloaders intact)
     final_ext = os.path.splitext(actual_file)[1] or (".mp3" if mode == "audio" else ".mp4")
     final_path = os.path.join(temp_dir, f"{safe_title}{final_ext}")
     if actual_file != final_path:
