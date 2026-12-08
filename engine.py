@@ -4,11 +4,14 @@ import uuid
 import shutil
 import tempfile
 import subprocess
+from urllib.parse import quote
 from typing import Optional
+import requests
 import yt_dlp
 import imageio_ffmpeg
 
 FFMPEG_PATH = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+YT_RELAY_BASE = "https://save2offline-yt-relay.moinulislammohabbat723.workers.dev"
 
 
 def _parse_time_to_seconds(time_str: Optional[str]) -> Optional[float]:
@@ -29,6 +32,13 @@ def _parse_time_to_seconds(time_str: Optional[str]) -> Optional[float]:
     if len(parts_f) == 1:
         return parts_f[0]
     return None
+
+
+def _extract_youtube_id(url: str) -> Optional[str]:
+    m = re.search(
+        r"(?:v=|/shorts/|youtu\.be/|/embed/|/live/)([0-9A-Za-z_-]{11})", url
+    )
+    return m.group(1) if m else None
 
 
 def _write_cookie_file(temp_dir: str, cookie_text: Optional[str]) -> Optional[str]:
@@ -90,6 +100,137 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
         }
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _process_youtube_streams(
+    video_id: str,
+    temp_dir: str,
+    mode: str,
+    quality: int,
+    start_sec: Optional[float],
+    end_sec: Optional[float],
+) -> str:
+    """Fetches separate best video + best audio streams from Worker /streams and merges/trims with FFmpeg."""
+    res = requests.post(
+        f"{YT_RELAY_BASE}/streams",
+        json={"videoId": video_id, "quality": quality},
+        timeout=25,
+    )
+    data = res.json()
+    if not data.get("ok") or not data.get("videoUrl"):
+        raise RuntimeError(data.get("error") or "YouTube stream extraction failed.")
+
+    ua = data.get("ua") or ""
+
+    def make_proxy(raw_url: str) -> str:
+        return f"{YT_RELAY_BASE}/proxy?url={quote(raw_url, safe='')}&ua={quote(ua, safe='')}"
+
+    has_trim = (start_sec is not None and start_sec > 0) or (
+        end_sec is not None and end_sec > 0
+    )
+    suffix = "_trimmed" if has_trim else ""
+    ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
+    final_path = os.path.join(temp_dir, f"Save2Offline_YT{suffix}.{ext}")
+
+    trim_args = []
+    if start_sec is not None and start_sec > 0:
+        trim_args += ["-ss", f"{start_sec:.3f}"]
+    if end_sec is not None and end_sec > 0:
+        if start_sec is not None and end_sec > start_sec:
+            trim_args += ["-t", f"{(end_sec - start_sec):.3f}"]
+        elif start_sec is None:
+            trim_args += ["-t", f"{end_sec:.3f}"]
+
+    if mode == "audio":
+        audio_target = data.get("audioUrl") or data.get("videoUrl")
+        audio_proxy = make_proxy(audio_target)
+        cmd = [FFMPEG_PATH, "-y"] + trim_args + [
+            "-i",
+            audio_proxy,
+            "-vn",
+            "-acodec",
+            "libmp3lame",
+            "-b:a",
+            "320k",
+            final_path,
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return final_path
+
+    video_proxy = make_proxy(data["videoUrl"])
+
+    if mode == "gif":
+        cmd = [FFMPEG_PATH, "-y"] + trim_args + [
+            "-i",
+            video_proxy,
+            "-vf",
+            "fps=12,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            "-loop",
+            "0",
+            final_path,
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return final_path
+
+    # Merge separate video stream + separate audio stream so Shorts ALWAYS have sound
+    if data.get("audioUrl") and not data.get("muxed"):
+        audio_proxy = make_proxy(data["audioUrl"])
+        cmd = (
+            [FFMPEG_PATH, "-y"]
+            + trim_args
+            + ["-i", video_proxy]
+            + trim_args
+            + [
+                "-i",
+                audio_proxy,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+                "-movflags",
+                "+faststart",
+                final_path,
+            ]
+        )
+    else:
+        cmd = (
+            [FFMPEG_PATH, "-y"]
+            + trim_args
+            + [
+                "-i",
+                video_proxy,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+                "-movflags",
+                "+faststart",
+                final_path,
+            ]
+        )
+
+    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return final_path
 
 
 def _process_with_ffmpeg(
@@ -164,12 +305,12 @@ def process_download(
     if start_sec is not None and end_sec is not None and end_sec <= start_sec:
         raise ValueError("Trim End time must be greater than Trim Start time.")
 
-    # Direct Cloudflare Worker relay stream URL (used for YouTube Trim / Shorts AAC fix)
-    if "workers.dev/proxy" in url or "workers.dev/stream" in url:
-        ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
-        suffix = "_trimmed" if has_trim else ""
-        final_path = os.path.join(temp_dir, f"Save2Offline_YouTube{suffix}.{ext}")
-        return _process_with_ffmpeg(url, final_path, start_sec, end_sec, mode)
+    # Any YouTube URL (Shorts or Trim) goes through Worker /streams + FFmpeg merger
+    yt_id = _extract_youtube_id(url)
+    if yt_id:
+        return _process_youtube_streams(
+            yt_id, temp_dir, mode, quality, start_sec, end_sec
+        )
 
     # All other platforms (Facebook, Instagram, TikTok, X, etc.)
     cookie_path = _write_cookie_file(temp_dir, cookie_text)
