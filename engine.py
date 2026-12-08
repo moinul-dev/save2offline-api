@@ -10,7 +10,7 @@ import requests
 import yt_dlp
 import imageio_ffmpeg
 
-FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
+FFMPEG_PATH = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
 YT_RELAY_BASE = "https://save2offline-yt-relay.moinulislammohabbat723.workers.dev"
 
 
@@ -129,7 +129,6 @@ def _process_youtube_via_relay(
     adaptive = sd.get("adaptiveFormats") or []
     muxed = sd.get("formats") or []
 
-    # Pick best audio stream
     audios = [
         f
         for f in adaptive
@@ -137,7 +136,6 @@ def _process_youtube_via_relay(
     ]
     audios.sort(key=lambda x: x.get("bitrate", 0), reverse=True)
 
-    # Pick best video stream <= requested quality
     videos = [
         f
         for f in adaptive
@@ -149,7 +147,6 @@ def _process_youtube_via_relay(
         videos[0] if videos else None,
     )
 
-    # Fallback to muxed if adaptive missing
     if not picked_video and muxed:
         muxed_valid = [f for f in muxed if f.get("url")]
         muxed_valid.sort(key=lambda x: x.get("height", 0), reverse=True)
@@ -209,7 +206,6 @@ def _process_youtube_via_relay(
         subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return final_path
 
-    # Video mode: combine adaptive video + adaptive audio with fast seeking before inputs
     if audios and "mp4a" not in str(picked_video.get("mimeType", "")):
         audio_proxy = make_proxy(audios[0]["url"])
         cmd = (
@@ -342,14 +338,12 @@ def process_download(
     if start_sec is not None and end_sec is not None and end_sec <= start_sec:
         raise ValueError("Trim End time must be greater than Trim Start time.")
 
-    # Route YouTube URLs through Cloudflare Worker relay + FFmpeg (avoids Render IP bot block & preserves audio)
     yt_id = _extract_youtube_id(url)
     if yt_id:
         return _process_youtube_via_relay(
             yt_id, temp_dir, mode, quality, start_sec, end_sec
         )
 
-    # All other platforms (Facebook, Instagram, TikTok, X, etc.) remain untouched
     cookie_path = _write_cookie_file(temp_dir, cookie_text)
     opts = _base_ydl_opts(cookie_path)
     uid = uuid.uuid4().hex[:8]
