@@ -4,14 +4,11 @@ import uuid
 import shutil
 import tempfile
 import subprocess
-from urllib.parse import quote
 from typing import Optional
-import requests
 import yt_dlp
 import imageio_ffmpeg
 
 FFMPEG_PATH = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
-YT_RELAY_BASE = "https://save2offline-yt-relay.moinulislammohabbat723.workers.dev"
 
 
 def _parse_time_to_seconds(time_str: Optional[str]) -> Optional[float]:
@@ -32,13 +29,6 @@ def _parse_time_to_seconds(time_str: Optional[str]) -> Optional[float]:
     if len(parts_f) == 1:
         return parts_f[0]
     return None
-
-
-def _extract_youtube_id(url: str) -> Optional[str]:
-    m = re.search(
-        r"(?:v=|/shorts/|youtu\.be/|/embed/|/live/)([0-9A-Za-z_-]{11})", url
-    )
-    return m.group(1) if m else None
 
 
 def _write_cookie_file(temp_dir: str, cookie_text: Optional[str]) -> Optional[str]:
@@ -102,172 +92,8 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def _process_youtube_via_relay(
-    video_id: str,
-    temp_dir: str,
-    mode: str,
-    quality: int,
-    start_sec: Optional[float],
-    end_sec: Optional[float],
-) -> str:
-    """Fetches YouTube video + audio streams via Cloudflare Worker relay (no bot block) and trims/merges with FFmpeg."""
-    res = requests.post(
-        f"{YT_RELAY_BASE}/player",
-        json={"videoId": video_id},
-        timeout=25,
-    )
-    payload = res.json()
-    if not payload.get("ok") or not payload.get("data"):
-        raise RuntimeError(payload.get("error") or "YouTube relay stream failed.")
-
-    data = payload["data"]
-    ua = payload.get("ua") or ""
-    sd = data.get("streamingData") or {}
-    title = (data.get("videoDetails") or {}).get("title") or "YouTube_Video"
-    safe_title = re.sub(r'[\\/*?:"<>|]', "", title)[:60].strip() or "YouTube_Video"
-
-    adaptive = sd.get("adaptiveFormats") or []
-    muxed = sd.get("formats") or []
-
-    audios = [
-        f
-        for f in adaptive
-        if f.get("url") and str(f.get("mimeType", "")).startswith("audio/")
-    ]
-    audios.sort(key=lambda x: x.get("bitrate", 0), reverse=True)
-
-    videos = [
-        f
-        for f in adaptive
-        if f.get("url") and str(f.get("mimeType", "")).startswith("video/")
-    ]
-    videos.sort(key=lambda x: (x.get("height", 0), x.get("bitrate", 0)), reverse=True)
-    picked_video = next(
-        (v for v in videos if (v.get("height") or 0) <= quality),
-        videos[0] if videos else None,
-    )
-
-    if not picked_video and muxed:
-        muxed_valid = [f for f in muxed if f.get("url")]
-        muxed_valid.sort(key=lambda x: x.get("height", 0), reverse=True)
-        picked_video = muxed_valid[0] if muxed_valid else None
-
-    if not picked_video and mode != "audio":
-        raise RuntimeError("No downloadable YouTube video stream found.")
-
-    def make_proxy(raw_url: str) -> str:
-        return f"{YT_RELAY_BASE}/proxy?url={quote(raw_url, safe='')}&ua={quote(ua, safe='')}"
-
-    has_trim = (start_sec is not None and start_sec > 0) or (
-        end_sec is not None and end_sec > 0
-    )
-    suffix = "_trimmed" if has_trim else ""
-    ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
-    final_path = os.path.join(temp_dir, f"{safe_title}{suffix}.{ext}")
-
-    trim_args = []
-    if start_sec is not None and start_sec > 0:
-        trim_args += ["-ss", f"{start_sec:.3f}"]
-    if end_sec is not None and end_sec > 0:
-        if start_sec is not None and end_sec > start_sec:
-            trim_args += ["-t", f"{(end_sec - start_sec):.3f}"]
-        elif start_sec is None:
-            trim_args += ["-t", f"{end_sec:.3f}"]
-
-    if mode == "audio":
-        if not audios:
-            raise RuntimeError("No audio stream found for this YouTube video.")
-        audio_proxy = make_proxy(audios[0]["url"])
-        cmd = [FFMPEG_PATH, "-y"] + trim_args + [
-            "-i",
-            audio_proxy,
-            "-vn",
-            "-acodec",
-            "libmp3lame",
-            "-b:a",
-            "320k",
-            final_path,
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        return final_path
-
-    video_proxy = make_proxy(picked_video["url"])
-
-    if mode == "gif":
-        cmd = [FFMPEG_PATH, "-y"] + trim_args + [
-            "-i",
-            video_proxy,
-            "-vf",
-            "fps=12,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-            "-loop",
-            "0",
-            final_path,
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        return final_path
-
-    if audios and "mp4a" not in str(picked_video.get("mimeType", "")):
-        audio_proxy = make_proxy(audios[0]["url"])
-        cmd = (
-            [FFMPEG_PATH, "-y"]
-            + trim_args
-            + ["-i", video_proxy]
-            + trim_args
-            + [
-                "-i",
-                audio_proxy,
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "23",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "44100",
-                "-movflags",
-                "+faststart",
-                final_path,
-            ]
-        )
-    else:
-        cmd = (
-            [FFMPEG_PATH, "-y"]
-            + trim_args
-            + [
-                "-i",
-                video_proxy,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "23",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "44100",
-                "-movflags",
-                "+faststart",
-                final_path,
-            ]
-        )
-
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return final_path
-
-
 def _process_with_ffmpeg(
-    input_path: str,
+    input_source: str,
     output_path: str,
     start_sec: Optional[float],
     end_sec: Optional[float],
@@ -278,7 +104,7 @@ def _process_with_ffmpeg(
     if start_sec is not None and start_sec > 0:
         cmd += ["-ss", f"{start_sec:.3f}"]
 
-    cmd += ["-i", input_path]
+    cmd += ["-i", input_source]
 
     if end_sec is not None and end_sec > 0:
         if start_sec is not None and end_sec > start_sec:
@@ -338,12 +164,14 @@ def process_download(
     if start_sec is not None and end_sec is not None and end_sec <= start_sec:
         raise ValueError("Trim End time must be greater than Trim Start time.")
 
-    yt_id = _extract_youtube_id(url)
-    if yt_id:
-        return _process_youtube_via_relay(
-            yt_id, temp_dir, mode, quality, start_sec, end_sec
-        )
+    # Direct Cloudflare Worker relay stream URL (used for YouTube Trim / Shorts AAC fix)
+    if "workers.dev/proxy" in url or "workers.dev/stream" in url:
+        ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
+        suffix = "_trimmed" if has_trim else ""
+        final_path = os.path.join(temp_dir, f"Save2Offline_YouTube{suffix}.{ext}")
+        return _process_with_ffmpeg(url, final_path, start_sec, end_sec, mode)
 
+    # All other platforms (Facebook, Instagram, TikTok, X, etc.)
     cookie_path = _write_cookie_file(temp_dir, cookie_text)
     opts = _base_ydl_opts(cookie_path)
     uid = uuid.uuid4().hex[:8]
