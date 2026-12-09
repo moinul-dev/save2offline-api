@@ -26,7 +26,7 @@ class AnalyzeRequest(BaseModel):
 
 class DownloadRequest(BaseModel):
     url: str
-    mode: str = "video"       # video | audio | gif
+    mode: str = "video"
     quality: int = 1080
     start_time: Optional[str] = None
     end_time: Optional[str] = None
@@ -39,7 +39,7 @@ def cleanup_file(file_path: str):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "online", "engine": "Save2Offline Universal API v2.2"}
+    return {"status": "online", "engine": "Save2Offline Universal API v2.4"}
 
 @app.post("/api/analyze")
 def api_analyze(req: AnalyzeRequest):
@@ -78,7 +78,7 @@ async def api_process_upload(
     start_time: Optional[str] = Form(None),
     end_time: Optional[str] = Form(None),
 ):
-    temp_dir = tempfile.mkdtemp(prefix="s2o_up_")
+    temp_dir = tempfile.mkdtemp(prefix="s2o_trim_")
     try:
         start_sec = _parse_time_to_seconds(start_time)
         end_sec = _parse_time_to_seconds(end_time)
@@ -96,7 +96,6 @@ async def api_process_upload(
         suffix = "_trimmed" if has_trim else ""
         output_path = os.path.join(temp_dir, f"Save2Offline_YT{suffix}.{ext}")
 
-        # If separate audio stream was uploaded (for silent 720p/1080p Shorts), merge video + audio
         if audio_file is not None and mode == "video":
             audio_path = os.path.join(temp_dir, f"aud_{uid}.m4a")
             with open(audio_path, "wb") as f:
