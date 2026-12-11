@@ -497,33 +497,76 @@ def process_download(
     if not actual_file or not os.path.exists(actual_file):
         raise FileNotFoundError("Media download failed before post-processing.")
 
-    # Never silently deliver a video with no sound: if the source has an
-    # audio track but yt-dlp gave us a video-only file (happens with some
-    # Instagram reels), retry once with the single muxed "best" format.
-    # If that still has no audio, fail loudly instead of handing the user
-    # a silent video.
+    # Never silently deliver a video with no sound. Some Instagram reels
+    # serve a video-only file to datacenter IPs even though the reel has
+    # audio (the audio lives in a separate DASH stream). If the source has
+    # an audio track but the download came back video-only:
+    #   1. download the audio stream on its own and mux it in with ffmpeg;
+    #   2. if that fails, retry once with the single muxed "best" format;
+    #   3. if that still has no audio, fail loudly instead of handing the
+    #      user a silent video.
     if mode == "video":
         _pr = _probe_streams(actual_file)
         if _pr is not None and not _pr["has_audio"] and info.get("acodec") not in (None, "none"):
-            retry_opts = {
-                "outtmpl": os.path.join(temp_dir, f"retry_{uid}.%(ext)s"),
-                "format": "best",
-            }
+            # 1. Audio rescue: fetch bestaudio alone and mux it in.
             try:
+                audio_opts = {
+                    "outtmpl": os.path.join(temp_dir, f"audio_{uid}.%(ext)s"),
+                    "format": "ba/bestaudio",
+                }
                 _extract_info_with_fallback(
-                    url, cookie_path, download=True, extra_opts=retry_opts
+                    url, cookie_path, download=True, extra_opts=audio_opts
                 )
+                audio_file = None
                 for fname in sorted(os.listdir(temp_dir)):
-                    if fname.startswith(f"retry_{uid}") and not re.search(r"\.f\d+\.", fname):
-                        cand = os.path.join(temp_dir, fname)
-                        _cp = _probe_streams(cand)
-                        if _cp and _cp["has_audio"]:
-                            actual_file = cand
+                    if fname.startswith(f"audio_{uid}") and not re.search(r"\.f\d+\.", fname):
+                        audio_file = os.path.join(temp_dir, fname)
                         break
+                if audio_file:
+                    _ap = _probe_streams(audio_file)
+                    _vp = _probe_streams(actual_file)
+                    if _ap and _ap["has_audio"] and _vp and _vp["has_video"]:
+                        muxed = os.path.join(temp_dir, f"muxed_{uid}.mp4")
+                        if _vp["vcodec"] == "h264" and _ap["acodec"] in ("aac", "mp3"):
+                            _mux_cmd = [FFMPEG_PATH, "-y", "-i", actual_file, "-i", audio_file,
+                                        "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                                        "-shortest", "-movflags", "+faststart", muxed]
+                        else:
+                            _mux_cmd = [FFMPEG_PATH, "-y", "-i", actual_file, "-i", audio_file,
+                                        "-map", "0:v:0", "-map", "1:a:0",
+                                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                                        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                                        "-shortest", "-movflags", "+faststart", muxed]
+                        subprocess.run(_mux_cmd, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, timeout=300, check=True)
+                        _mp = _probe_streams(muxed)
+                        if _mp and _mp["has_audio"]:
+                            actual_file = muxed
             except Exception:
                 pass
+            # 2. Still silent? Retry once with the single muxed "best" format.
             _pr2 = _probe_streams(actual_file)
             if _pr2 is not None and not _pr2["has_audio"]:
+                retry_opts = {
+                    "outtmpl": os.path.join(temp_dir, f"retry_{uid}.%(ext)s"),
+                    "format": "best",
+                }
+                try:
+                    _extract_info_with_fallback(
+                        url, cookie_path, download=True, extra_opts=retry_opts
+                    )
+                    for fname in sorted(os.listdir(temp_dir)):
+                        if fname.startswith(f"retry_{uid}") and not re.search(r"\.f\d+\.", fname):
+                            cand = os.path.join(temp_dir, fname)
+                            _cp = _probe_streams(cand)
+                            if _cp and _cp["has_audio"]:
+                                actual_file = cand
+                            break
+                except Exception:
+                    pass
+            # 3. Still silent — fail loudly instead of delivering a silent video.
+            _pr3 = _probe_streams(actual_file)
+            if _pr3 is not None and not _pr3["has_audio"]:
                 raise ValueError(
                     "This video has no audio available to download — the source only gave a silent video."
                 )
