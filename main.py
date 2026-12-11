@@ -1,6 +1,7 @@
 import os
 import shutil
 from typing import Optional
+from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -29,6 +30,16 @@ class DownloadRequest(BaseModel):
     end_time: Optional[str] = None
     cookies: Optional[str] = None
 
+def _validate_url(url: str):
+    """FIX: reject non-URLs instantly instead of letting yt-dlp burn
+    ~9 seconds on them before failing (e.g. the old 'hello' input)."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        raise HTTPException(status_code=400, detail="Sothik video link din.")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Sothik video link din.")
+
 def cleanup_file(file_path: str):
     parent_dir = os.path.dirname(file_path)
     if os.path.exists(parent_dir):
@@ -40,6 +51,7 @@ def health_check():
 
 @app.post("/api/analyze")
 def api_analyze(req: AnalyzeRequest):
+    _validate_url(req.url)
     try:
         return analyze_url(req.url, req.cookies)
     except Exception as e:
@@ -47,6 +59,7 @@ def api_analyze(req: AnalyzeRequest):
 
 @app.post("/api/download")
 def api_download(req: DownloadRequest, background_tasks: BackgroundTasks):
+    _validate_url(req.url)
     try:
         file_path = process_download(
             url=req.url,

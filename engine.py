@@ -53,6 +53,12 @@ def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
         "ffmpeg_location": FFMPEG_PATH,
         "geo_bypass": True,
         "nocheckcertificate": True,
+        # FIX: never hang forever on a dead extractor / login wall.
+        # A stuck request used to block the single uvicorn worker for minutes.
+        "socket_timeout": 15,
+        "retries": 2,
+        "fragment_retries": 2,
+        "extractor_retries": 2,
         "http_headers": {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
             "Accept-Language": "en-US,en;q=0.9",
@@ -158,6 +164,24 @@ def _process_with_ffmpeg(
     return output_path
 
 
+def _remux_copy(input_source: str, output_path: str) -> str:
+    """Fast stream-copy remux (mkv/webm -> mp4) without re-encoding.
+
+    Takes seconds instead of the minutes a full libx264 re-encode needs
+    on the small Render instance. Raises on failure so the caller can
+    fall back to the full re-encode.
+    """
+    cmd = [
+        FFMPEG_PATH, "-y", "-i", input_source,
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-c", "copy", "-movflags", "+faststart", output_path,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg remux error: {proc.stderr[-300:]}")
+    return output_path
+
+
 def process_download(
     url: str,
     mode: str = "video",
@@ -213,5 +237,23 @@ def process_download(
     ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
     suffix = "_trimmed" if has_trim else ""
     final_path = os.path.join(temp_dir, f"{safe_title}{suffix}.{ext}")
+
+    # FIX: without a trim there is no reason to re-encode the whole video.
+    # The old code always ran libx264 ultrafast on every download, which
+    # took minutes on Render's small instance and often looked "hung".
+    # Now: mp3/mp4 files are copied as-is, anything else is remuxed
+    # with a stream copy (seconds). Full re-encode stays only for
+    # trims, GIFs and audio conversion, where it is actually needed.
+    if not has_trim and mode == "video":
+        if actual_file.lower().endswith(".mp4"):
+            shutil.copyfile(actual_file, final_path)
+            return final_path
+        try:
+            return _remux_copy(actual_file, final_path)
+        except RuntimeError:
+            pass  # fall through to the full re-encode below
+    if not has_trim and mode == "audio" and actual_file.lower().endswith(".mp3"):
+        shutil.copyfile(actual_file, final_path)
+        return final_path
 
     return _process_with_ffmpeg(actual_file, final_path, start_sec, end_sec, mode)
