@@ -192,29 +192,45 @@ def _download_image_via_requests(img_url: str, temp_dir: str) -> str:
 
 
 def _probe_streams(path: str) -> Optional[dict]:
-    """ffprobe the file: video/audio codec + whether an audio track exists.
+    """Probe the file: video/audio codec + whether an audio track exists.
 
-    Returns None when ffprobe is missing or the probe fails (caller then
-    falls back to the safe full re-encode).
+    Uses ffprobe when present; falls back to parsing `ffmpeg -i` output
+    so the probe still works on hosts without ffprobe. The silent-video
+    guard depends on this — a missing probe must not silently disable it.
+    Returns None only when both probes fail.
     """
-    if not FFPROBE_PATH:
-        return None
+    if FFPROBE_PATH:
+        try:
+            proc = subprocess.run(
+                [FFPROBE_PATH, "-v", "quiet", "-print_format", "json",
+                 "-show_streams", path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+            )
+            if proc.returncode == 0:
+                streams = json.loads(proc.stdout).get("streams", [])
+                video = next((s for s in streams if s.get("codec_type") == "video"), None)
+                audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+                return {
+                    "vcodec": (video or {}).get("codec_name"),
+                    "acodec": (audio or {}).get("codec_name"),
+                    "has_video": video is not None,
+                    "has_audio": audio is not None,
+                }
+        except Exception:
+            pass
     try:
         proc = subprocess.run(
-            [FFPROBE_PATH, "-v", "quiet", "-print_format", "json",
-             "-show_streams", path],
+            [FFMPEG_PATH, "-hide_banner", "-i", path],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
         )
-        if proc.returncode != 0:
-            return None
-        streams = json.loads(proc.stdout).get("streams", [])
-        video = next((s for s in streams if s.get("codec_type") == "video"), None)
-        audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        text = proc.stderr or ""
+        vm = re.search(r"Video:\s*([a-z0-9_]+)", text)
+        am = re.search(r"Audio:\s*([a-z0-9_]+)", text)
         return {
-            "vcodec": (video or {}).get("codec_name"),
-            "acodec": (audio or {}).get("codec_name"),
-            "has_video": video is not None,
-            "has_audio": audio is not None,
+            "vcodec": vm.group(1) if vm else None,
+            "acodec": am.group(1) if am else None,
+            "has_video": "Video:" in text,
+            "has_audio": "Audio:" in text,
         }
     except Exception:
         return None
