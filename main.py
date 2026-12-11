@@ -59,6 +59,10 @@ def _friendly_error(e: Exception) -> str:
         return ("This TikTok video is not available right now — it may have "
                 "been deleted, made private, or blocked in this region. "
                 "If it still plays on TikTok, try again later.")
+    if "Sign in to confirm" in detail or "not a bot" in detail:
+        return ("YouTube is asking to sign in for this video, so it cannot "
+                "be downloaded without login. Paste your YouTube cookies in "
+                "the app's cookie box and try again, or try a different video.")
     return detail
 
 
