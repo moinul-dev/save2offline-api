@@ -49,13 +49,22 @@ def cleanup_file(file_path: str):
 def health_check():
     return {"status": "online", "engine": "Save2Offline Universal API v2.0"}
 
+def _friendly_error(e: Exception) -> str:
+    """Turn raw yt-dlp errors into something a user can act on."""
+    detail = str(e)
+    if "No video formats found" in detail:
+        return ("This post has no downloadable video. Photo posts sometimes "
+                "need login — try pasting cookies in the app, or try a video post.")
+    return detail
+
+
 @app.post("/api/analyze")
 def api_analyze(req: AnalyzeRequest):
     _validate_url(req.url)
     try:
         return analyze_url(req.url, req.cookies)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=_friendly_error(e))
 
 @app.post("/api/download")
 def api_download(req: DownloadRequest, background_tasks: BackgroundTasks):
@@ -79,4 +88,4 @@ def api_download(req: DownloadRequest, background_tasks: BackgroundTasks):
             media_type="application/octet-stream"
         )
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=_friendly_error(e))

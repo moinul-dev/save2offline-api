@@ -72,6 +72,100 @@ def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
     return opts
 
 
+def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=None):
+    """Extract (or download) with YouTube player-client fallbacks.
+
+    YouTube's "Sign in to confirm you're not a bot" check blocks the
+    default web client for some videos; the android / ios / tv clients
+    usually get through. Only bot-check errors trigger a retry.
+    """
+    clients = [None, "android", "ios", "tv_embedded"]
+    last_err = None
+    for client in clients:
+        opts = _base_ydl_opts(cookie_path)
+        if client:
+            opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+        if extra_opts:
+            opts.update(extra_opts)
+        opts["skip_download"] = not download
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=download)
+        except Exception as e:
+            msg = str(e)
+            if "confirm you" in msg or "not a bot" in msg or "Sign in to confirm" in msg:
+                last_err = e
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("Extraction failed.")
+
+
+def _instagram_og_fallback(url: str) -> Optional[dict]:
+    """Photo posts: yt-dlp cannot extract images ("No video formats
+    found"), so read the post page's Open Graph tags instead."""
+    if "instagram.com" not in url.lower() and "instagr.am" not in url.lower():
+        return None
+    try:
+        import requests
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        r = requests.get(url, headers=headers, timeout=15)
+        html = r.text or ""
+    except Exception:
+        return None
+
+    def _og(prop: str) -> Optional[str]:
+        m = re.search(r'<meta[^>]+property=["\']' + prop + r'["\'][^>]+content=["\']([^"\']+)["\']', html)
+        if not m:
+            m = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']' + prop + r'["\']', html)
+        return m.group(1) if m else None
+
+    img = _og("og:image")
+    if not img:
+        return None
+    return {
+        "title": _og("og:title") or "Instagram Photo",
+        "thumbnail": img,
+        "directImageUrl": img,
+        "duration": 0,
+        "uploader": "Instagram",
+        "platform": "INSTAGRAM",
+        "resolutions": [],
+        "mediaType": "image",
+    }
+
+
+def _download_image_via_requests(img_url: str, temp_dir: str) -> str:
+    """Download a direct image URL (og:image) to a file and return its path."""
+    import requests
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+    }
+    r = requests.get(img_url, headers=headers, timeout=60, stream=True)
+    r.raise_for_status()
+    ctype = (r.headers.get("Content-Type") or "").lower()
+    if "png" in ctype:
+        ext = "png"
+    elif "webp" in ctype:
+        ext = "webp"
+    else:
+        ext = "jpg"
+    name = "Instagram_Photo"
+    m = re.search(r"/([^/?#]+\.(?:jpg|jpeg|png|webp))", img_url, re.I)
+    if m:
+        name = re.sub(r'[\\/*?:"<>|]', "", m.group(1).rsplit(".", 1)[0])[:60] or name
+    final_path = os.path.join(temp_dir, f"{name}.{ext}")
+    with open(final_path, "wb") as f:
+        for chunk in r.iter_content(chunk_size=65536):
+            if chunk:
+                f.write(chunk)
+    return final_path
+
+
 def _probe_streams(path: str) -> Optional[dict]:
     """ffprobe the file: video/audio codec + whether an audio track exists.
 
@@ -122,13 +216,17 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
     temp_dir = tempfile.mkdtemp(prefix="s2o_info_")
     try:
         cookie_path = _write_cookie_file(temp_dir, cookies)
-        opts = _base_ydl_opts(cookie_path)
-        opts["skip_download"] = True
-
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
+        try:
+            info = _extract_info_with_fallback(url, cookie_path, download=False)
+        except Exception as e:
+            # Instagram photo posts: yt-dlp raises "No video formats
+            # found" before any info comes back — fall back to og tags.
+            fb = _instagram_og_fallback(url)
+            if fb:
+                return fb
+            raise
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
 
         # Photo posts (Instagram / Facebook): yt-dlp reports an image
         # extension instead of video formats. The frontend shows a photo
@@ -309,39 +407,45 @@ def process_download(
             start_sec, end_sec = 0.0, 10.0
 
     cookie_path = _write_cookie_file(temp_dir, cookie_text)
-    opts = _base_ydl_opts(cookie_path)
     uid = uuid.uuid4().hex[:8]
-    opts["outtmpl"] = os.path.join(temp_dir, f"raw_{uid}.%(ext)s")
+    dl_opts = {"outtmpl": os.path.join(temp_dir, f"raw_{uid}.%(ext)s")}
 
     if mode == "audio":
-        opts["format"] = "bestaudio/best"
+        dl_opts["format"] = "bestaudio/best"
     elif mode == "photo":
-        opts["format"] = "best"
+        dl_opts["format"] = "best"
     elif mode == "gif":
         # GIFs only need a low-res source, and download_sections makes
         # yt-dlp fetch just the needed seconds instead of the whole video
         # (the full download + palettegen is what used to crash the
         # 512MB Render instance).
-        opts["format"] = (
-            "bv*[height<=480]+ba/best[height<=480]/best"
-        )
-        opts["merge_output_format"] = "mkv"
-        opts["download_sections"] = [
+        dl_opts["format"] = "bv*[height<=480]+ba/best[height<=480]/best"
+        dl_opts["merge_output_format"] = "mkv"
+        dl_opts["download_sections"] = [
             f"*{start_sec or 0:.0f}-{end_sec or 10:.0f}"
         ]
     else:
         # Force merged DASH video+audio (crucial for Instagram Reels audio)
-        opts["format"] = (
+        dl_opts["format"] = (
             f"bv*[height<={quality}]+ba/"
             f"bestvideo[height<={quality}]+bestaudio/"
             f"b[height<={quality}]/best"
         )
-        opts["merge_output_format"] = "mkv"
+        dl_opts["merge_output_format"] = "mkv"
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if "entries" in info and info["entries"]:
-            info = info["entries"][0]
+    try:
+        info = _extract_info_with_fallback(
+            url, cookie_path, download=True, extra_opts=dl_opts
+        )
+    except Exception as e:
+        # Photo posts: yt-dlp cannot download images — fetch og:image.
+        if mode == "photo":
+            fb = _instagram_og_fallback(url)
+            if fb and fb.get("directImageUrl"):
+                return _download_image_via_requests(fb["directImageUrl"], temp_dir)
+        raise
+    if "entries" in info and info["entries"]:
+        info = info["entries"][0]
 
     actual_file = None
     for fname in sorted(os.listdir(temp_dir)):
