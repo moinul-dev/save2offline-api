@@ -481,6 +481,37 @@ def process_download(
     if not actual_file or not os.path.exists(actual_file):
         raise FileNotFoundError("Media download failed before post-processing.")
 
+    # Never silently deliver a video with no sound: if the source has an
+    # audio track but yt-dlp gave us a video-only file (happens with some
+    # Instagram reels), retry once with the single muxed "best" format.
+    # If that still has no audio, fail loudly instead of handing the user
+    # a silent video.
+    if mode == "video":
+        _pr = _probe_streams(actual_file)
+        if _pr is not None and not _pr["has_audio"] and info.get("acodec") not in (None, "none"):
+            retry_opts = {
+                "outtmpl": os.path.join(temp_dir, f"retry_{uid}.%(ext)s"),
+                "format": "best",
+            }
+            try:
+                _extract_info_with_fallback(
+                    url, cookie_path, download=True, extra_opts=retry_opts
+                )
+                for fname in sorted(os.listdir(temp_dir)):
+                    if fname.startswith(f"retry_{uid}") and not re.search(r"\.f\d+\.", fname):
+                        cand = os.path.join(temp_dir, fname)
+                        _cp = _probe_streams(cand)
+                        if _cp and _cp["has_audio"]:
+                            actual_file = cand
+                        break
+            except Exception:
+                pass
+            _pr2 = _probe_streams(actual_file)
+            if _pr2 is not None and not _pr2["has_audio"]:
+                raise ValueError(
+                    "This video has no audio available to download — the source only gave a silent video."
+                )
+
     safe_title = re.sub(r'[\\/*?:"<>|]', "", info.get("title") or "Save2Offline")[:60].strip()
     if not safe_title:
         safe_title = "Save2Offline_Media"
