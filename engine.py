@@ -73,18 +73,38 @@ def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
 
 
 def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=None):
-    """Extract (or download) with YouTube player-client fallbacks.
+    """Extract (or download) with per-site fallbacks.
 
-    YouTube's "Sign in to confirm you're not a bot" check blocks the
+    YouTube: the "Sign in to confirm you're not a bot" check blocks the
     default web client for some videos; the android / ios / tv clients
-    usually get through. Only bot-check errors trigger a retry.
+    usually get through.
+    TikTok: the default API host answers "Video not available, status
+    code 10231" for videos that are actually public (oEmbed and tikwm
+    prove it); other API hostnames usually answer fine.
+    Only those retryable errors trigger another attempt.
     """
-    clients = [None, "android", "ios", "tv_embedded"]
+    low = url.lower()
+    is_youtube = "youtube.com" in low or "youtu.be" in low
+    is_tiktok = "tiktok.com" in low or "vt.tiktok.com" in low
+    attempts = [{}]
+    if is_youtube:
+        attempts += [
+            {"extractor_args": {"youtube": {"player_client": [c]}}}
+            for c in ("android", "ios", "tv_embedded")
+        ]
+    elif is_tiktok:
+        attempts += [
+            {"extractor_args": {"tiktok": {"api_hostname": [h]}}}
+            for h in (
+                "api22-normal-c-useast1a.tiktokv.com",
+                "api16-normal-c-useast2a.tiktokv.com",
+                "api19-normal-c-useast1a.tiktokv.com",
+            )
+        ]
     last_err = None
-    for client in clients:
+    for override in attempts:
         opts = _base_ydl_opts(cookie_path)
-        if client:
-            opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+        opts.update(override)
         if extra_opts:
             opts.update(extra_opts)
         opts["skip_download"] = not download
@@ -93,7 +113,12 @@ def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=Non
                 return ydl.extract_info(url, download=download)
         except Exception as e:
             msg = str(e)
-            if "confirm you" in msg or "not a bot" in msg or "Sign in to confirm" in msg:
+            retryable = (
+                "confirm you" in msg or "not a bot" in msg
+                or "Sign in to confirm" in msg
+                or "10231" in msg or "Video not available" in msg
+            )
+            if retryable:
                 last_err = e
                 continue
             raise

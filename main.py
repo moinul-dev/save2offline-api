@@ -55,6 +55,10 @@ def _friendly_error(e: Exception) -> str:
     if "No video formats found" in detail:
         return ("This post has no downloadable video. Photo posts sometimes "
                 "need login — try pasting cookies in the app, or try a video post.")
+    if "Video not available" in detail or "10231" in detail:
+        return ("This TikTok video is not available right now — it may have "
+                "been deleted, made private, or blocked in this region. "
+                "If it still plays on TikTok, try again later.")
     return detail
 
 
