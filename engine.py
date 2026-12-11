@@ -315,12 +315,41 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _input_duration_sec(path: str) -> Optional[float]:
+    """Duration in seconds of a media file, for ffmpeg progress reporting.
+    Tries ffprobe, then parses `ffmpeg -i` output. Returns None if unknown."""
+    if FFPROBE_PATH:
+        try:
+            dp = subprocess.run(
+                [FFPROBE_PATH, "-v", "quiet", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+            )
+            v = float(dp.stdout.strip())
+            if v > 0:
+                return v
+        except Exception:
+            pass
+    try:
+        dp = subprocess.run(
+            [FFMPEG_PATH, "-hide_banner", "-i", path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+        )
+        m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", dp.stderr or "")
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        pass
+    return None
+
+
 def _process_with_ffmpeg(
     input_source: str,
     output_path: str,
     start_sec: Optional[float],
     end_sec: Optional[float],
     mode: str,
+    progress_cb=None,
 ) -> str:
     cmd = [FFMPEG_PATH, "-y"]
 
@@ -372,6 +401,43 @@ def _process_with_ffmpeg(
             "+faststart",
             output_path,
         ]
+
+    # Long re-encodes (e.g. a 270s Facebook 1080p video on Render's slow
+    # CPU) used to sit at 70% with no sign of life, so background jobs
+    # looked stuck. Report real encode progress (70-95%) via ffmpeg's
+    # -progress output when a callback and a known duration are available.
+    out_sec = None
+    if progress_cb is not None:
+        out_sec = _input_duration_sec(input_source)
+        if out_sec:
+            if start_sec is not None and start_sec > 0:
+                out_sec -= start_sec
+            if end_sec is not None and end_sec > 0:
+                trim_len = (end_sec - start_sec) if (start_sec is not None and start_sec > 0) else end_sec
+                if trim_len > 0:
+                    out_sec = min(out_sec, trim_len)
+            if out_sec is None or out_sec <= 0:
+                out_sec = None
+    if progress_cb is not None and out_sec:
+        cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for line in proc.stdout:
+                m = re.match(r"out_time_ms=(\d+)", line.strip())
+                if m and out_sec:
+                    frac = min(1.0, int(m.group(1)) / 1000000.0 / out_sec)
+                    try:
+                        progress_cb(70 + int(25 * frac))
+                    except Exception:
+                        pass
+            _, err = proc.communicate()
+        except Exception:
+            proc.kill()
+            _, err = proc.communicate()
+            raise RuntimeError(f"FFmpeg error: {err[-300:]}")
+        if proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg error: {err[-300:]}")
+        return output_path
 
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
@@ -638,15 +704,19 @@ def process_download(
 
     # Never silently deliver a video with no sound. Some Instagram reels
     # serve a video-only file to datacenter IPs even though the reel has
-    # audio (the audio lives in a separate DASH stream). If the source has
-    # an audio track but the download came back video-only:
-    #   1. download the audio stream on its own and mux it in with ffmpeg;
-    #   2. if that fails, retry once with the single muxed "best" format;
+    # audio (the audio lives in a separate DASH stream) — and from some
+    # datacenter IPs the formats list shows no audio at all, so gating
+    # the rescue on the formats list skips exactly when it is needed.
+    # If the download came back video-only:
+    #   1. download the audio stream on its own and mux it in with ffmpeg
+    #      (tried always — it fails fast when no audio format exists);
+    #   2. if that fails and the source lists audio formats, retry once
+    #      with the single muxed "best" format;
     #   3. if that still has no audio, fail loudly instead of handing the
     #      user a silent video.
     if mode == "video":
         _pr = _probe_streams(actual_file)
-        if _pr is not None and not _pr["has_audio"] and _source_has_audio(info):
+        if _pr is not None and not _pr["has_audio"]:
             # 1. Audio rescue: fetch bestaudio alone and mux it in.
             try:
                 audio_opts = {
@@ -683,9 +753,10 @@ def process_download(
                             actual_file = muxed
             except Exception:
                 pass
-            # 2. Still silent? Retry once with the single muxed "best" format.
+            # 2. Still silent and the source lists audio formats?
+            # Retry once with the single muxed "best" format.
             _pr2 = _probe_streams(actual_file)
-            if _pr2 is not None and not _pr2["has_audio"]:
+            if _pr2 is not None and not _pr2["has_audio"] and _source_has_audio(info):
                 retry_opts = {
                     "outtmpl": os.path.join(temp_dir, f"retry_{uid}.%(ext)s"),
                     "format": "best",
@@ -707,7 +778,9 @@ def process_download(
             _pr3 = _probe_streams(actual_file)
             if _pr3 is not None and not _pr3["has_audio"]:
                 raise ValueError(
-                    "This video has no audio available to download — the source only gave a silent video."
+                    "This video downloaded without sound — the platform only gave a silent file from this server. "
+                    "If the video has sound, paste your cookies for this platform in the app's cookie box and try again, "
+                    "or try a different video."
                 )
 
     # Background-job progress: the source file is downloaded (guard and
@@ -765,4 +838,4 @@ def process_download(
             except RuntimeError:
                 pass  # fall through to the full re-encode below
 
-    return _process_with_ffmpeg(actual_file, final_path, start_sec, end_sec, mode)
+    return _process_with_ffmpeg(actual_file, final_path, start_sec, end_sec, mode, progress_cb=progress_cb)
