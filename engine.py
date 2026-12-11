@@ -196,9 +196,11 @@ def _process_with_ffmpeg(
     if mode == "audio":
         cmd += ["-vn", "-acodec", "libmp3lame", "-b:a", "320k", output_path]
     elif mode == "gif":
+        # Smaller + fewer frames: the old 480px/12fps palettegen on a full
+        # video could exhaust the 512MB Render instance and crash it.
         cmd += [
             "-vf",
-            "fps=12,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            "fps=10,scale=320:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
             "-loop",
             "0",
             output_path,
@@ -315,6 +317,18 @@ def process_download(
         opts["format"] = "bestaudio/best"
     elif mode == "photo":
         opts["format"] = "best"
+    elif mode == "gif":
+        # GIFs only need a low-res source, and download_sections makes
+        # yt-dlp fetch just the needed seconds instead of the whole video
+        # (the full download + palettegen is what used to crash the
+        # 512MB Render instance).
+        opts["format"] = (
+            "bv*[height<=480]+ba/best[height<=480]/best"
+        )
+        opts["merge_output_format"] = "mkv"
+        opts["download_sections"] = [
+            f"*{start_sec or 0:.0f}-{end_sec or 10:.0f}"
+        ]
     else:
         # Force merged DASH video+audio (crucial for Instagram Reels audio)
         opts["format"] = (
