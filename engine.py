@@ -532,6 +532,7 @@ def process_download(
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     cookie_text: Optional[str] = None,
+    progress_cb=None,
 ) -> str:
     temp_dir = tempfile.mkdtemp(prefix="s2o_dl_")
     start_sec = _parse_time_to_seconds(start_time)
@@ -577,6 +578,21 @@ def process_download(
             f"b[height<={quality}]/best"
         )
         dl_opts["merge_output_format"] = "mkv"
+
+    # Background-job progress: report yt-dlp download progress (5-60%).
+    if progress_cb is not None:
+        def _dl_hook(d):
+            try:
+                if d.get("status") == "downloading":
+                    total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                    done = d.get("downloaded_bytes") or 0
+                    if total:
+                        progress_cb(5 + int(55 * done / total))
+                elif d.get("status") == "finished":
+                    progress_cb(60)
+            except Exception:
+                pass
+        dl_opts["progress_hooks"] = [_dl_hook]
 
     try:
         info = _extract_info_with_fallback(
@@ -693,6 +709,14 @@ def process_download(
                 raise ValueError(
                     "This video has no audio available to download — the source only gave a silent video."
                 )
+
+    # Background-job progress: the source file is downloaded (guard and
+    # its retries are done too) — post-processing is next.
+    if progress_cb is not None:
+        try:
+            progress_cb(70)
+        except Exception:
+            pass
 
     safe_title = re.sub(r'[\\/*?:"<>|]', "", info.get("title") or "Save2Offline")[:60].strip()
     if not safe_title:
