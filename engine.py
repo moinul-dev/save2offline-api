@@ -265,6 +265,10 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
             fb = _instagram_og_fallback(url)
             if fb:
                 return fb
+            # X/Twitter: yt-dlp metadata endpoint times out on datacenter IPs.
+            fx = _twitter_fx_fallback(url)
+            if fx:
+                return fx
             raise
         if "entries" in info and info["entries"]:
             info = info["entries"][0]
@@ -421,6 +425,106 @@ def _trim_copy(input_source: str, output_path: str,
     return output_path
 
 
+def _is_twitter_url(url: str) -> bool:
+    return re.search(r"^https?://(?:www\.|mobile\.)?(x\.com|twitter\.com)/", url.lower()) is not None
+
+
+def _twitter_fx_fallback(url: str) -> Optional[dict]:
+    """X/Twitter fallback via the public fxtwitter API.
+
+    yt-dlp's Twitter metadata endpoint times out or blocks datacenter IPs
+    (the backend download then hangs until Render kills the idle
+    connection). fxtwitter returns the tweet JSON including the direct
+    video.twimg.com mp4 URL — no auth needed. Returns an analyze-shaped
+    dict plus directVideoUrl, or None when unavailable.
+    """
+    import requests
+    m = re.search(r"(?:x\.com|twitter\.com)/([^/?#]+)/status/(\d+)", url, re.I)
+    if not m:
+        return None
+    api_url = f"https://api.fxtwitter.com/{m.group(1)}/status/{m.group(2)}"
+    try:
+        r = requests.get(api_url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+        }, timeout=20)
+        if r.status_code != 200:
+            return None
+        tw = (r.json() or {}).get("tweet") or {}
+        videos = ((tw.get("media") or {}).get("videos") or [])
+        if not videos:
+            return None
+        v = videos[0]
+        dur = v.get("duration") or 0
+        try:
+            dur = int(float(dur))
+        except Exception:
+            dur = 0
+        author = tw.get("author") or {}
+        height = v.get("height") or 0
+        return {
+            "title": (tw.get("text") or "X Video")[:120],
+            "thumbnail": v.get("thumbnail_url") or "",
+            "duration": dur,
+            "uploader": author.get("name") or author.get("screen_name") or "X",
+            "platform": "TWITTER",
+            "resolutions": [height] if height else [720],
+            "mediaType": "video",
+            "directVideoUrl": v.get("url"),
+        }
+    except Exception:
+        return None
+
+
+def _download_video_via_requests(video_url: str, temp_dir: str, filename: str, deadline_s: int = 240) -> Optional[str]:
+    """Stream a direct video URL to disk with an overall deadline.
+
+    Returns the saved path, or None on any failure. The deadline matters:
+    a trickling CDN stream must fail instead of hanging the request
+    forever (Render kills idle connections after ~4-5 min anyway).
+    """
+    import time as _time
+    import requests
+    path = os.path.join(temp_dir, filename)
+    try:
+        with requests.get(video_url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+        }, timeout=30, stream=True) as resp:
+            if resp.status_code != 200:
+                return None
+            start = _time.time()
+            with open(path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if _time.time() - start > deadline_s:
+                        return None
+                    if chunk:
+                        f.write(chunk)
+        if os.path.getsize(path) < 1024:
+            return None
+        return path
+    except Exception:
+        try:
+            os.unlink(path)
+        except Exception:
+            pass
+        return None
+
+
+def _source_has_audio(info: dict) -> bool:
+    """True if the source offers any audio at all.
+
+    Checks every listed format first, then falls back to the info's own
+    acodec. The formats-list check matters: for some Instagram reels the
+    selected ("best") format is video-only from a datacenter IP, so
+    info["acodec"] is "none" even though a separate audio DASH stream
+    exists in the formats list. Gating the audio rescue on info acodec
+    alone would skip the rescue exactly when it is needed most.
+    """
+    for f in info.get("formats") or []:
+        if f.get("acodec") not in (None, "none"):
+            return True
+    return info.get("acodec") not in (None, "none")
+
+
 def process_download(
     url: str,
     mode: str = "video",
@@ -484,7 +588,26 @@ def process_download(
             fb = _instagram_og_fallback(url)
             if fb and fb.get("directImageUrl"):
                 return _download_image_via_requests(fb["directImageUrl"], temp_dir)
-        raise
+        # X/Twitter video: yt-dlp metadata times out on datacenter IPs —
+        # fetch the direct mp4 via fxtwitter and continue with the normal
+        # post-processing flow (saved as raw_<uid>.mp4 so discovery below
+        # finds it).
+        _fx_ok = False
+        if mode == "video" and _is_twitter_url(url):
+            fx = _twitter_fx_fallback(url)
+            if fx and fx.get("directVideoUrl"):
+                dl = _download_video_via_requests(
+                    fx["directVideoUrl"], temp_dir, f"raw_{uid}.mp4"
+                )
+                if dl:
+                    info = {
+                        "title": fx.get("title") or "Save2Offline",
+                        "acodec": "mp4a.40.2",
+                        "formats": [{"acodec": "mp4a.40.2", "vcodec": "h264"}],
+                    }
+                    _fx_ok = True
+        if not _fx_ok:
+            raise
     if "entries" in info and info["entries"]:
         info = info["entries"][0]
 
@@ -507,7 +630,7 @@ def process_download(
     #      user a silent video.
     if mode == "video":
         _pr = _probe_streams(actual_file)
-        if _pr is not None and not _pr["has_audio"] and info.get("acodec") not in (None, "none"):
+        if _pr is not None and not _pr["has_audio"] and _source_has_audio(info):
             # 1. Audio rescue: fetch bestaudio alone and mux it in.
             try:
                 audio_opts = {
