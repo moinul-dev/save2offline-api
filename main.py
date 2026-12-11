@@ -31,14 +31,14 @@ class DownloadRequest(BaseModel):
     cookies: Optional[str] = None
 
 def _validate_url(url: str):
-    """FIX: reject non-URLs instantly instead of letting yt-dlp burn
+    """Reject non-URLs instantly instead of letting yt-dlp burn
     ~9 seconds on them before failing (e.g. the old 'hello' input)."""
     try:
         parsed = urlparse((url or "").strip())
     except Exception:
-        raise HTTPException(status_code=400, detail="Sothik video link din.")
+        raise HTTPException(status_code=400, detail="Please enter a valid video link.")
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(status_code=400, detail="Sothik video link din.")
+        raise HTTPException(status_code=400, detail="Please enter a valid video link.")
 
 def cleanup_file(file_path: str):
     parent_dir = os.path.dirname(file_path)
@@ -60,6 +60,8 @@ def api_analyze(req: AnalyzeRequest):
 @app.post("/api/download")
 def api_download(req: DownloadRequest, background_tasks: BackgroundTasks):
     _validate_url(req.url)
+    if req.mode not in ("video", "audio", "gif", "photo"):
+        raise HTTPException(status_code=400, detail="Unsupported download mode.")
     try:
         file_path = process_download(
             url=req.url,

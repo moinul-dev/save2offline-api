@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import uuid
@@ -9,6 +10,9 @@ import yt_dlp
 import imageio_ffmpeg
 
 FFMPEG_PATH = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+FFPROBE_PATH = shutil.which("ffprobe")
+
+IMAGE_EXTS = ("jpg", "jpeg", "png", "webp")
 
 
 def _parse_time_to_seconds(time_str: Optional[str]) -> Optional[float]:
@@ -53,8 +57,7 @@ def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
         "ffmpeg_location": FFMPEG_PATH,
         "geo_bypass": True,
         "nocheckcertificate": True,
-        # FIX: never hang forever on a dead extractor / login wall.
-        # A stuck request used to block the single uvicorn worker for minutes.
+        # Never hang forever on a dead extractor / login wall.
         "socket_timeout": 15,
         "retries": 2,
         "fragment_retries": 2,
@@ -69,6 +72,52 @@ def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
     return opts
 
 
+def _probe_streams(path: str) -> Optional[dict]:
+    """ffprobe the file: video/audio codec + whether an audio track exists.
+
+    Returns None when ffprobe is missing or the probe fails (caller then
+    falls back to the safe full re-encode).
+    """
+    if not FFPROBE_PATH:
+        return None
+    try:
+        proc = subprocess.run(
+            [FFPROBE_PATH, "-v", "quiet", "-print_format", "json",
+             "-show_streams", path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+        )
+        if proc.returncode != 0:
+            return None
+        streams = json.loads(proc.stdout).get("streams", [])
+        video = next((s for s in streams if s.get("codec_type") == "video"), None)
+        audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        return {
+            "vcodec": (video or {}).get("codec_name"),
+            "acodec": (audio or {}).get("codec_name"),
+            "has_video": video is not None,
+            "has_audio": audio is not None,
+        }
+    except Exception:
+        return None
+
+
+def _is_phone_safe_mp4(path: str) -> bool:
+    """True only if the file is already H.264 + AAC/MP3 (or video-only).
+
+    Anything else (VP9, AV1, Opus, webm, ...) is remuxed/re-encoded below,
+    because saving it as .mp4 is what used to play back as a black video
+    (or with no sound) on phones.
+    """
+    probe = _probe_streams(path)
+    if not probe or not probe["has_video"]:
+        return False
+    if probe["vcodec"] != "h264":
+        return False
+    if probe["has_audio"] and probe["acodec"] not in ("aac", "mp3"):
+        return False
+    return True
+
+
 def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
     temp_dir = tempfile.mkdtemp(prefix="s2o_info_")
     try:
@@ -81,14 +130,34 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
             if "entries" in info and info["entries"]:
                 info = info["entries"][0]
 
-        formats = []
+        # Photo posts (Instagram / Facebook): yt-dlp reports an image
+        # extension instead of video formats. The frontend shows a photo
+        # card for these instead of video controls.
+        ext = (info.get("ext") or "").lower()
+        formats = info.get("formats") or []
+        is_image = ext in IMAGE_EXTS or (
+            bool(formats)
+            and all((f.get("ext") or "").lower() in IMAGE_EXTS for f in formats)
+        )
+        if is_image:
+            return {
+                "title": info.get("title") or "Photo",
+                "thumbnail": info.get("thumbnail") or info.get("url") or "",
+                "duration": 0,
+                "uploader": info.get("uploader") or info.get("channel") or "Unknown",
+                "platform": (info.get("extractor_key") or "Web").upper(),
+                "resolutions": [],
+                "mediaType": "image",
+            }
+
         seen_heights = set()
-        for f in info.get("formats", []):
+        out_formats = []
+        for f in formats:
             h = f.get("height")
             if h and h >= 144 and h not in seen_heights:
                 seen_heights.add(h)
-                formats.append(h)
-        formats.sort(reverse=True)
+                out_formats.append(h)
+        out_formats.sort(reverse=True)
 
         return {
             "title": info.get("title") or "Untitled Media",
@@ -96,7 +165,8 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
             "duration": info.get("duration") or 0,
             "uploader": info.get("uploader") or info.get("channel") or "Unknown",
             "platform": (info.get("extractor_key") or "Web").upper(),
-            "resolutions": formats if formats else [1080, 720, 480, 360],
+            "resolutions": out_formats if out_formats else [1080, 720, 480, 360],
+            "mediaType": "video",
         }
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -182,6 +252,34 @@ def _remux_copy(input_source: str, output_path: str) -> str:
     return output_path
 
 
+def _trim_copy(input_source: str, output_path: str,
+               start_sec: Optional[float], end_sec: Optional[float],
+               mode: str) -> str:
+    """Fast trim with stream copy (seek before input). Seconds, not minutes.
+
+    Cut points snap to keyframes, so this is used only when the source is
+    already phone-safe (H.264 + AAC/MP3). Raises on failure so the caller
+    can fall back to the accurate re-encode trim.
+    """
+    cmd = [FFMPEG_PATH, "-y"]
+    if start_sec is not None and start_sec > 0:
+        cmd += ["-ss", f"{start_sec:.3f}"]
+    cmd += ["-i", input_source]
+    if end_sec is not None and end_sec > 0:
+        duration = (end_sec - start_sec) if (start_sec is not None and end_sec > start_sec) else end_sec
+        if duration > 0:
+            cmd += ["-t", f"{duration:.3f}"]
+    if mode == "audio":
+        cmd += ["-vn", "-c:a", "copy", output_path]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?",
+                "-c", "copy", "-movflags", "+faststart", output_path]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg trim-copy error: {proc.stderr[-300:]}")
+    return output_path
+
+
 def process_download(
     url: str,
     mode: str = "video",
@@ -200,6 +298,14 @@ def process_download(
     if start_sec is not None and end_sec is not None and end_sec <= start_sec:
         raise ValueError("Trim End time must be greater than Trim Start time.")
 
+    # GIFs are capped: a full-length video took minutes to turn into a GIF
+    # and always timed out. Max 15s of a trim, else the first 10 seconds.
+    if mode == "gif":
+        if has_trim and end_sec is not None and start_sec is not None and (end_sec - start_sec) > 15:
+            end_sec = start_sec + 15
+        elif not has_trim:
+            start_sec, end_sec = 0.0, 10.0
+
     cookie_path = _write_cookie_file(temp_dir, cookie_text)
     opts = _base_ydl_opts(cookie_path)
     uid = uuid.uuid4().hex[:8]
@@ -207,6 +313,8 @@ def process_download(
 
     if mode == "audio":
         opts["format"] = "bestaudio/best"
+    elif mode == "photo":
+        opts["format"] = "best"
     else:
         # Force merged DASH video+audio (crucial for Instagram Reels audio)
         opts["format"] = (
@@ -234,26 +342,47 @@ def process_download(
     if not safe_title:
         safe_title = "Save2Offline_Media"
 
+    if mode == "photo":
+        file_ext = actual_file.rsplit(".", 1)[-1].lower() if "." in actual_file else ""
+        if file_ext not in IMAGE_EXTS:
+            raise ValueError("No photo found in this post.")
+        final_path = os.path.join(temp_dir, f"{safe_title}.{file_ext}")
+        shutil.copyfile(actual_file, final_path)
+        return final_path
+
     ext = "mp3" if mode == "audio" else ("gif" if mode == "gif" else "mp4")
     suffix = "_trimmed" if has_trim else ""
     final_path = os.path.join(temp_dir, f"{safe_title}{suffix}.{ext}")
 
-    # FIX: without a trim there is no reason to re-encode the whole video.
-    # The old code always ran libx264 ultrafast on every download, which
-    # took minutes on Render's small instance and often looked "hung".
-    # Now: mp3/mp4 files are copied as-is, anything else is remuxed
-    # with a stream copy (seconds). Full re-encode stays only for
-    # trims, GIFs and audio conversion, where it is actually needed.
+    # No-trim video: copy/remux only when the file is already phone-safe
+    # (H.264 + AAC/MP3). Anything else is re-encoded below, so a VP9/AV1
+    # or Opus file can never reach the user mislabeled as .mp4 (black
+    # video / no sound on phones).
     if not has_trim and mode == "video":
-        if actual_file.lower().endswith(".mp4"):
-            shutil.copyfile(actual_file, final_path)
-            return final_path
-        try:
-            return _remux_copy(actual_file, final_path)
-        except RuntimeError:
-            pass  # fall through to the full re-encode below
+        if _is_phone_safe_mp4(actual_file):
+            if actual_file.lower().endswith(".mp4"):
+                shutil.copyfile(actual_file, final_path)
+                return final_path
+            try:
+                return _remux_copy(actual_file, final_path)
+            except RuntimeError:
+                pass  # fall through to the full re-encode below
     if not has_trim and mode == "audio" and actual_file.lower().endswith(".mp3"):
         shutil.copyfile(actual_file, final_path)
         return final_path
+
+    # Trim: try the fast stream-copy trim first when the source is
+    # phone-safe, otherwise fall through to the accurate re-encode.
+    if has_trim and mode in ("video", "audio"):
+        safe_for_copy = (
+            _is_phone_safe_mp4(actual_file)
+            if mode == "video"
+            else actual_file.lower().endswith(".mp3")
+        )
+        if safe_for_copy:
+            try:
+                return _trim_copy(actual_file, final_path, start_sec, end_sec, mode)
+            except RuntimeError:
+                pass  # fall through to the full re-encode below
 
     return _process_with_ffmpeg(actual_file, final_path, start_sec, end_sec, mode)
