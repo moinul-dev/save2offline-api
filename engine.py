@@ -129,16 +129,55 @@ def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=Non
 
 def _instagram_og_fallback(url: str) -> Optional[dict]:
     """Photo posts: yt-dlp cannot extract images ("No video formats
-    found"), so read the post page's Open Graph tags instead."""
+    found"), so read the image URL from the post page instead.
+
+    A plain anonymous page fetch gets Instagram's login-wall page (no
+    og:image, no media JSON). Warming the session first — the same
+    get_ruling_for_content check yt-dlp makes, which sets csrftoken /
+    mid / ig_did cookies — makes Instagram serve the full page, whose
+    embedded JSON carries image_versions2 candidates (the full-size
+    photo; og:image is only a small crop). No login cookies needed.
+    Verified 2026-12-12 on post DgtmVoXGg88: 234KB full-size JPEG.
+    """
     if "instagram.com" not in url.lower() and "instagr.am" not in url.lower():
         return None
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
     try:
         import requests
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+        session = requests.Session()
+        # Warm the session so Instagram serves the full page, not the
+        # login wall. Failure here is fine — the page fetch still tries.
+        m = re.search(r"/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
+        if m:
+            alphabet = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        "abcdefghijklmnopqrstuvwxyz0123456789-_")
+            media_id = 0
+            for ch in m.group(1):
+                media_id = media_id * 64 + alphabet.index(ch)
+            try:
+                session.get(
+                    "https://www.instagram.com/api/v1/web/get_ruling_for_content/",
+                    params={"content_type": "MEDIA", "target_id": media_id},
+                    headers={
+                        "X-IG-App-ID": "936619743392459",
+                        "X-ASBD-ID": "359341",
+                        "X-IG-WWW-Claim": "0",
+                        "Origin": "https://www.instagram.com",
+                        "Accept": "*/*",
+                        "User-Agent": ua,
+                    },
+                    timeout=10,
+                )
+            except Exception:
+                pass
+        r = session.get(url, headers={
+            "User-Agent": ua,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
-        }
-        r = requests.get(url, headers=headers, timeout=15)
+            "Sec-Fetch-Mode": "navigate",
+            "Referer": "https://www.instagram.com/",
+        }, timeout=15)
         html = r.text or ""
     except Exception:
         return None
@@ -149,11 +188,19 @@ def _instagram_og_fallback(url: str) -> Optional[dict]:
             m = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']' + prop + r'["\']', html)
         return m.group(1) if m else None
 
-    img = _og("og:image")
+    def _clean(u: str) -> str:
+        return (u.replace("\\u0026", "&").replace("\\/", "/")
+                 .replace("&amp;", "&"))
+
+    # Full-size photo first; og:image (a small crop) only as backup.
+    candidates = re.findall(
+        r'"image_versions2":\{"candidates":\[\{"url":"([^"]+)"', html)
+    img = _clean(candidates[0]) if candidates else _og("og:image")
     if not img:
         return None
+    import html as _html
     return {
-        "title": _og("og:title") or "Instagram Photo",
+        "title": _html.unescape(_og("og:title") or "") or "Instagram Photo",
         "thumbnail": img,
         "directImageUrl": img,
         "duration": 0,
