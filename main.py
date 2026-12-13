@@ -1,10 +1,8 @@
 import os
 import queue
 import shutil
-import subprocess
 import threading
 import time
-import urllib.request
 import uuid
 from typing import Dict, Optional
 from urllib.parse import urlparse
@@ -54,82 +52,6 @@ def cleanup_file(file_path: str):
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
     return {"status": "online", "engine": "Save2Offline Universal API v2.0"}
-
-
-# ---------------------------------------------------------------------------
-# PO-token provider (bgutil) for YouTube
-#
-# YouTube bot-checks Render's datacenter IP for Shorts. A PO token minted
-# by the local bgutil server (127.0.0.1:4416) may make the mweb client
-# look legitimate enough to pass. The Docker CMD starts the server, but
-# if it ever dies (or the service runs without the Dockerfile CMD), this
-# watchdog relaunches it. Failure is non-fatal: YouTube downloads simply
-# degrade to the previous behaviour (friendly cookie-guidance error).
-# ---------------------------------------------------------------------------
-_BGUTIL_MAIN = "/opt/bgutil/server/build/main.js"
-
-
-def _pot_ping(timeout=1.5):
-    try:
-        with urllib.request.urlopen(
-            "http://127.0.0.1:4416/ping", timeout=timeout
-        ) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
-def _ensure_pot_server():
-    # Give a CMD-launched server a chance to come up first.
-    for _ in range(8):
-        if _pot_ping():
-            return
-        time.sleep(2)
-    node = shutil.which("node")
-    if not node or not os.path.exists(_BGUTIL_MAIN):
-        return
-    while True:
-        try:
-            env = dict(os.environ, NODE_OPTIONS="--max-old-space-size=128")
-            proc = subprocess.Popen(
-                [node, _BGUTIL_MAIN, "--port", "4416"], env=env
-            )
-            proc.wait()
-        except Exception:
-            pass
-        time.sleep(10)
-        if _pot_ping():
-            return
-
-
-threading.Thread(target=_ensure_pot_server, daemon=True).start()
-
-
-@app.get("/api/pot-status")
-def pot_status():
-    """Diagnostic: is the PO-token stack actually alive on this host?"""
-    import importlib.metadata as _md
-    info = {"pot_server_up": _pot_ping(), "bgutil_main_exists": os.path.exists(_BGUTIL_MAIN)}
-    node = shutil.which("node")
-    info["node"] = node
-    if node:
-        try:
-            info["node_version"] = subprocess.run(
-                [node, "--version"], capture_output=True, text=True, timeout=5
-            ).stdout.strip()
-        except Exception:
-            info["node_version"] = None
-    info["ffmpeg"] = shutil.which("ffmpeg")
-    info["ffprobe"] = shutil.which("ffprobe")
-    try:
-        info["bgutil_plugin_version"] = _md.version("bgutil-ytdlp-pot-provider")
-    except Exception:
-        info["bgutil_plugin_version"] = None
-    try:
-        info["yt_dlp_version"] = _md.version("yt-dlp")
-    except Exception:
-        info["yt_dlp_version"] = None
-    return info
 
 def _friendly_error(e: Exception) -> str:
     """Turn raw yt-dlp errors into something a user can act on."""

@@ -2,7 +2,6 @@ fastapi
 uvicorn[standard]
 https://github.com/yt-dlp/yt-dlp/archive/master.tar.gz
 yt-dlp-ejs
-bgutil-ytdlp-pot-provider==2.0.2
 imageio-ffmpeg
 pydantic
 python-multipart
