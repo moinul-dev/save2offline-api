@@ -67,6 +67,15 @@ def _friendly_error(e: Exception) -> str:
         return ("YouTube is asking to sign in for this video, so it cannot "
                 "be downloaded without login. Paste your YouTube cookies in "
                 "the app's cookie box and try again, or try a different video.")
+    if "facebook.com/login" in detail or "login_required" in detail.lower():
+        return ("Facebook is asking to log in for this post, so it cannot "
+                "be downloaded without login. Paste your Facebook cookies "
+                "in the app's cookie box and try again, or try a different post.")
+    if detail.startswith("ERROR:") or "Unsupported URL" in detail:
+        # Never surface raw yt-dlp text (URLs, github links) to the user.
+        return ("This link could not be downloaded. It may be private, "
+                "deleted, or need login — try pasting cookies in the app, "
+                "or try a different link.")
     return detail
 
 

@@ -340,13 +340,18 @@ def analyze_url(url: str, cookies: Optional[str] = None) -> dict:
                 "mediaType": "image",
             }
 
-        seen_heights = set()
+        # Resolutions are the SHORTER side ("720p" = 1280x720 landscape
+        # or 720x1280 portrait), matching the download selector's cap.
+        # Heights alone labelled a 1080x1920 portrait video "1920p" and
+        # made the quality values mean different things per platform.
+        seen_sides = set()
         out_formats = []
         for f in formats:
-            h = f.get("height")
-            if h and h >= 144 and h not in seen_heights:
-                seen_heights.add(h)
-                out_formats.append(h)
+            w, h = f.get("width"), f.get("height")
+            side = min(w, h) if (w and h) else (h or w)
+            if side and side >= 144 and side not in seen_sides:
+                seen_sides.add(side)
+                out_formats.append(side)
         out_formats.sort(reverse=True)
 
         return {
@@ -669,6 +674,21 @@ def process_download(
     uid = uuid.uuid4().hex[:8]
     dl_opts = {"outtmpl": os.path.join(temp_dir, f"raw_{uid}.%(ext)s")}
 
+    # Quality caps the SHORTER side ("720p" = 1280x720 landscape or
+    # 720x1280 portrait). A plain height<=quality cap broke portrait
+    # video both ways: quality=720 matched nothing and fell through to
+    # /best (bigger file than asked), quality=1080 excluded the
+    # 720x1280 format and delivered 540x960. The first alternative
+    # handles portrait (width capped, height above the cap), the
+    # second landscape/square (height capped).
+    def _capped(cap):
+        return (
+            f"bv*[width<={cap}][height>{cap}]+ba/"
+            f"bv*[height<={cap}]+ba/"
+            f"b[width<={cap}][height>{cap}]/"
+            f"b[height<={cap}]/best"
+        )
+
     if mode == "audio":
         dl_opts["format"] = "bestaudio/best"
     elif mode == "photo":
@@ -678,19 +698,29 @@ def process_download(
         # yt-dlp fetch just the needed seconds instead of the whole video
         # (the full download + palettegen is what used to crash the
         # 512MB Render instance).
-        dl_opts["format"] = "bv*[height<=480]+ba/best[height<=480]/best"
+        dl_opts["format"] = _capped(480)
         dl_opts["merge_output_format"] = "mkv"
         dl_opts["download_sections"] = [
             f"*{start_sec or 0:.0f}-{end_sec or 10:.0f}"
         ]
     else:
         # Force merged DASH video+audio (crucial for Instagram Reels audio)
-        dl_opts["format"] = (
-            f"bv*[height<={quality}]+ba/"
-            f"bestvideo[height<={quality}]+bestaudio/"
-            f"b[height<={quality}]/best"
-        )
+        dl_opts["format"] = _capped(quality)
         dl_opts["merge_output_format"] = "mkv"
+
+    if mode in ("video", "gif"):
+        # DASH fragments in parallel: googlevideo throttles single
+        # connections from datacenter IPs to a trickle.
+        dl_opts["concurrent_fragments"] = 4
+        if "youtube.com" in url.lower() or "youtu.be" in url.lower():
+            # Prefer H.264 + AAC so the phone-safe stream-copy fast path
+            # applies. yt-dlp's default sort picks AV1/VP9 + Opus
+            # (YouTube 720p = AV1+Opus), forcing a full re-encode on
+            # Render's throttled CPU — a 213s video blew past the 270s
+            # connection cutoff. Scoped to YouTube: on TikTok the codec
+            # preference outranked resolution (H.264 576p over H.265
+            # 720p), which would silently lower the delivered quality.
+            dl_opts["format_sort"] = ["vcodec:h264", "acodec:aac"]
 
     # Background-job progress: report yt-dlp download progress (5-60%).
     if progress_cb is not None:
