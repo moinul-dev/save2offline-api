@@ -72,6 +72,33 @@ def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
     return opts
 
 
+_POT_PING_CACHE = {"at": 0.0, "up": False}
+
+
+def _pot_server_up() -> bool:
+    """Is the local bgutil PO-token server (127.0.0.1:4416) answering?
+
+    The mweb/tv/web_safari YouTube clients only help when a PO token can
+    actually be minted; without the server each such attempt just adds a
+    slow failure. Cached for 60s so analyze+download don't ping twice.
+    """
+    import time
+    import urllib.request
+    now = time.time()
+    if now - _POT_PING_CACHE["at"] < 60:
+        return _POT_PING_CACHE["up"]
+    up = False
+    try:
+        with urllib.request.urlopen(
+            "http://127.0.0.1:4416/ping", timeout=1.5
+        ) as r:
+            up = r.status == 200
+    except Exception:
+        up = False
+    _POT_PING_CACHE.update(at=now, up=up)
+    return up
+
+
 def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=None):
     """Extract (or download) with per-site fallbacks.
 
@@ -88,9 +115,22 @@ def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=Non
     is_tiktok = "tiktok.com" in low or "vt.tiktok.com" in low
     attempts = [{}]
     if is_youtube:
+        clients = []
+        if _pot_server_up():
+            # PO-token clients first (bgutil docs: mweb/tv/web_safari are
+            # the clients that actually request a token; the default /
+            # android / ios clients fail LOGIN_REQUIRED before the token
+            # step on flagged datacenter IPs). extractor_retries=0 so a
+            # token-mint failure falls through fast instead of repeating
+            # 20s provider timeouts.
+            clients += ["mweb", "tv", "web_safari"]
+        clients += ["android", "ios", "tv_embedded"]
         attempts += [
-            {"extractor_args": {"youtube": {"player_client": [c]}}}
-            for c in ("android", "ios", "tv_embedded")
+            {
+                "extractor_args": {"youtube": {"player_client": [c]}},
+                **({"extractor_retries": 0} if c in ("mweb", "tv", "web_safari") else {}),
+            }
+            for c in clients
         ]
     elif is_tiktok:
         attempts += [
@@ -107,6 +147,10 @@ def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=Non
         opts.update(override)
         if extra_opts:
             opts.update(extra_opts)
+        if is_youtube and shutil.which("node"):
+            # yt-dlp's EJS challenge solver needs a JS runtime; only deno
+            # is enabled by default, so opt node in explicitly.
+            opts["js_runtimes"] = {"node": {}}
         opts["skip_download"] = not download
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -116,6 +160,8 @@ def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=Non
             retryable = (
                 "confirm you" in msg or "not a bot" in msg
                 or "Sign in to confirm" in msg
+                or "LOGIN_REQUIRED" in msg
+                or "page needs to be reloaded" in msg
                 or "10231" in msg or "Video not available" in msg
             )
             if retryable:
