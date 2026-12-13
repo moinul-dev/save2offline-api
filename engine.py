@@ -49,6 +49,41 @@ def _write_cookie_file(temp_dir: str, cookie_text: Optional[str]) -> Optional[st
     return cookie_path
 
 
+def _proxy_for(url: str) -> Optional[str]:
+    """Optional residential-proxy support (added 2026-12-14, proxy-ready).
+
+    YouTube bot-checks Render's datacenter IP (Shorts especially); a
+    residential proxy gives requests a home-internet IP. Inactive until
+    the PROXY_URL environment variable is set on Render, e.g.
+    PROXY_URL=http://user:pass@host:port  (socks5:// also works).
+    PROXY_PLATFORMS (comma list, default "youtube") picks which
+    platforms route through it — default YouTube-only so big Facebook
+    jobs do not burn paid proxy gigabytes. Add e.g.
+    PROXY_PLATFORMS=youtube,instagram,facebook to widen it.
+    Credentials belong in Render env vars only, never in code/chat.
+    """
+    proxy = (os.environ.get("PROXY_URL") or "").strip()
+    if not proxy:
+        return None
+    platforms = {
+        p.strip().lower()
+        for p in (os.environ.get("PROXY_PLATFORMS") or "youtube").split(",")
+        if p.strip()
+    }
+    low = url.lower()
+    hosts = {
+        "youtube": ("youtube.com", "youtu.be"),
+        "instagram": ("instagram.com", "instagr.am"),
+        "facebook": ("facebook.com", "fb.watch", "fb.com"),
+        "tiktok": ("tiktok.com",),
+        "x": ("x.com", "twitter.com"),
+    }
+    for name, needles in hosts.items():
+        if name in platforms and any(n in low for n in needles):
+            return proxy
+    return None
+
+
 def _base_ydl_opts(cookie_path: Optional[str] = None) -> dict:
     opts = {
         "quiet": True,
@@ -104,6 +139,9 @@ def _extract_info_with_fallback(url, cookie_path, download=False, extra_opts=Non
     last_err = None
     for override in attempts:
         opts = _base_ydl_opts(cookie_path)
+        proxy = _proxy_for(url)
+        if proxy:
+            opts["proxy"] = proxy
         opts.update(override)
         if extra_opts:
             opts.update(extra_opts)
@@ -146,6 +184,9 @@ def _instagram_og_fallback(url: str) -> Optional[dict]:
     try:
         import requests
         session = requests.Session()
+        proxy = _proxy_for(url)
+        if proxy:
+            session.proxies = {"http": proxy, "https": proxy}
         # Warm the session so Instagram serves the full page, not the
         # login wall. Failure here is fine — the page fetch still tries.
         m = re.search(r"/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
